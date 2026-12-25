@@ -1404,7 +1404,9 @@ extension AppFeature {
         case .notch: return FeatureStrings.notch(L10n.shared.language).description
         case .radialMenu: return FeatureStrings.radialMenu(L10n.shared.language).hubDescription
         case .scratchpad: return FeatureStrings.scratchpad(L10n.shared.language).hubDescription
-        case .commandBar: return FeatureStrings.commandBar(L10n.shared.language).hubDescription
+        case .commandBar:
+            let description = FeatureStrings.commandBar(L10n.shared.language).hubDescription
+            return Defaults.defaultCommandBarTinycastEnabled ? description + " · Tinycast" : description
         case .cleaningMode: return hub.descCleaningMode
         case .mediaTools: return hub.descMediaTools
         case .cleaner:

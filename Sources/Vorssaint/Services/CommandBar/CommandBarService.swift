@@ -300,6 +300,7 @@ final class CommandBarService: ObservableObject {
     // MARK: - Lifecycle
 
     func syncWithPreferences() {
+        TinycastIntegration.stopIfDisabled()
         let available = AppFeature.commandBar.isAvailable
         let enabled = available
             && UserDefaults.standard.bool(forKey: DefaultsKey.commandBarShortcutEnabled)
@@ -927,12 +928,14 @@ final class CommandBarService: ObservableObject {
     /// quick tools so the two can never collide.
     private func syncRowHotkeys() {
         let wanted = AppFeature.commandBar.isAvailable ? rowShortcuts : [:]
+        lazy var tinycastEnabled = TinycastIntegration.isEnabled
         for hotkey in rowHotkeys.values { hotkey.unregister() }
         rowHotkeys = [:]
         var index: UInt32 = 0
         var refused: Set<String> = []
         for (key, shortcut) in wanted.sorted(by: { $0.key < $1.key })
         where CommandBarRowShortcuts.isUsable(shortcut) {
+            if key.hasPrefix(TinycastAction.rowPrefix), !tinycastEnabled { continue }
             let hotkey = QuickToolHotkey(id: 200 + index)
             hotkey.onPress = { [weak self] in self?.runRow(withStableKey: key) }
             // A combination another app already holds is refused by the system.

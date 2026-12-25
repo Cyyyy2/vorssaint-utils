@@ -1,0 +1,131 @@
+diff --git a/Tinycast/App/AppCore.swift b/Tinycast/App/AppCore.swift
+--- a/Tinycast/App/AppCore.swift
++++ b/Tinycast/App/AppCore.swift
+@@ -574,7 +574,8 @@
+             }
+             reportInstall(updateChecker.takeInstallReport())
+         }
+-        openPendingURLs()
++        // Keep the first command queued until the setup window releases its keys.
++        if OnboardingState.hasOnboarded { openPendingURLs() }
+     }
+
+     /// Settings' own process: the main app's state, loaded and kept in step, no engine started.
+@@ -657,9 +658,10 @@
+         }
+     }
+
+-    private func openPendingURLs() {
++    func openPendingURLs(showLauncherIfEmpty: Bool = false) {
+         let waiting = pendingURLs ?? []
+         pendingURLs = nil
++        if showLauncherIfEmpty && waiting.isEmpty { paletteCoordinator.showPalette(mode: .launcher) }
+         waiting.forEach(handleOpenURL)
+     }
+
+diff --git a/Tinycast/Features/Onboarding/OnboardingCoordinator.swift b/Tinycast/Features/Onboarding/OnboardingCoordinator.swift
+--- a/Tinycast/Features/Onboarding/OnboardingCoordinator.swift
++++ b/Tinycast/Features/Onboarding/OnboardingCoordinator.swift
+@@ -97,7 +97,7 @@
+         // The listener pauses every shortcut, so it must end before the launcher takes the keys.
+         model?.shortcut.stopListening()
+         OnboardingState.markOnboarded()
+-        core.paletteCoordinator.showPalette(mode: .launcher)
++        core.openPendingURLs(showLauncherIfEmpty: true)
+     }
+
+     private func finishOnboarding(_ model: OnboardingModel) {
+diff --git a/Tinycast/Features/Uninstall/Model/UninstallTarget.swift b/Tinycast/Features/Uninstall/Model/UninstallTarget.swift
+--- a/Tinycast/Features/Uninstall/Model/UninstallTarget.swift
++++ b/Tinycast/Features/Uninstall/Model/UninstallTarget.swift
+@@ -59,7 +59,10 @@
+         {
+             return nil
+         }
+-        if target.bundleURL.standardizedFileURL == ownBundleURL.standardizedFileURL { return nil }
++        // The running helper also belongs to its containing Vorssaint app.
++        let ownPath = ownBundleURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
++        let targetPath = target.bundleURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
++        if ownPath.starts(with: targetPath) { return nil }
+
+         let bundleID = target.bundleID.map(folded).flatMap { $0.isEmpty ? nil : $0 }
+         let names = safeNames(
+diff --git a/Tinycast/Features/Settings/AppSettings.swift b/Tinycast/Features/Settings/AppSettings.swift
+--- a/Tinycast/Features/Settings/AppSettings.swift
++++ b/Tinycast/Features/Settings/AppSettings.swift
+@@ -897,9 +897,8 @@
+             defaults.string(forKey: Key.clipboardDefaultAction.rawValue)
+             .flatMap(ClipboardDefaultAction.init) ?? .paste
+         launchAtLogin = LaunchAtLogin.isEnabled
+-        showInMenuBar =
+-            defaults.object(forKey: Key.showInMenuBar.rawValue) == nil
+-            || defaults.bool(forKey: Key.showInMenuBar.rawValue)
++        // The host already has a menu bar item. The second icon remains optional.
++        showInMenuBar = defaults.bool(forKey: Key.showInMenuBar.rawValue)
+         automaticallyCheckForUpdates =
+             defaults.object(forKey: Key.automaticallyCheckForUpdates.rawValue) == nil
+             || defaults.bool(forKey: Key.automaticallyCheckForUpdates.rawValue)
+diff --git a/Tinycast/Features/Onboarding/OnboardingShortcutView.swift b/Tinycast/Features/Onboarding/OnboardingShortcutView.swift
+--- a/Tinycast/Features/Onboarding/OnboardingShortcutView.swift
++++ b/Tinycast/Features/Onboarding/OnboardingShortcutView.swift
+@@ -2,12 +2,10 @@
+
+ struct OnboardingShortcutView: View {
+     let session: OnboardingShortcutSession
+-    @Environment(AppSettings.self) private var settings
+     @Environment(HotKeyManager.self) private var hotKeys
+     @Environment(\.appearsActive) private var appearsActive
+
+     var body: some View {
+-        @Bindable var settings = settings
+         VStack(spacing: Theme.Spacing.xxxl) {
+             OnboardingSetupPages.Header(
+                 title: session.isReady ? "Try Your Shortcut" : "Set Up Your Launcher"
+@@ -31,10 +29,6 @@
+                 }
+             }
+             .frame(minHeight: Theme.Onboarding.Notice.reservedHeight)
+-            Toggle("Launch at login", isOn: $settings.launchAtLogin)
+-                .toggleStyle(.switch)
+-                .controlSize(.small)
+-                .disabled(session.isConfirmed)
+         }
+         .multilineTextAlignment(.center)
+         // The listener ends whenever the window resigns key, so it starts again each time it returns.
+diff --git a/Tinycast/Features/Settings/Panes/GeneralSettingsView.swift b/Tinycast/Features/Settings/Panes/GeneralSettingsView.swift
+--- a/Tinycast/Features/Settings/Panes/GeneralSettingsView.swift
++++ b/Tinycast/Features/Settings/Panes/GeneralSettingsView.swift
+@@ -25,9 +25,6 @@
+                     }
+                 } label: {
+                     SettingsRowTitle(.generalGeneral, "Language")
+-                }
+-                Toggle(isOn: $settings.launchAtLogin) {
+-                    SettingsRowTitle(.generalGeneral, "Launch at login")
+                 }
+                 Toggle(isOn: $settings.showInMenuBar) {
+                     SettingsRowTitle(.generalGeneral, "Show in menu bar")
+diff --git a/Tinycast/Platform/LaunchAtLogin.swift b/Tinycast/Platform/LaunchAtLogin.swift
+--- a/Tinycast/Platform/LaunchAtLogin.swift
++++ b/Tinycast/Platform/LaunchAtLogin.swift
+@@ -1,11 +1,19 @@
++import Foundation
+ import ServiceManagement
+
+ enum LaunchAtLogin {
++    // A backup can carry a login preference even when its toggle is hidden.
++    // Only Vorssaint should register a login item for the combined app.
++    private static let embedded = Bundle.main.bundleURL.pathComponents.dropLast().contains {
++        $0.lowercased().hasSuffix(".app")
++    }
++
+     static var isEnabled: Bool {
+-        SMAppService.mainApp.status == .enabled
++        !embedded && SMAppService.mainApp.status == .enabled
+     }
+
+     static func set(_ enabled: Bool) {
++        guard !embedded else { return }
+         do {
+             if enabled {
+                 if SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }

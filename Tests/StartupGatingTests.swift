@@ -137,6 +137,18 @@ enum StartupGatingTests {
             service.syncRowHotkeys()
         }
 
+        let tinycast = TinycastAction.files.rowID
+        defaults.set(true, forKey: DefaultsKey.commandBarTinycastEnabled)
+        bind([tinycast: shortcut])
+        let registered = service.rowHotkeys[tinycast]
+        suite.expect(registered?.isRegistered == true, "an enabled Tinycast command accepts a row shortcut")
+        defaults.set(false, forKey: DefaultsKey.commandBarTinycastEnabled)
+        service.syncRowHotkeys()
+        Fixture.Queue.drain()
+        suite.expect(registered?.isRegistered == false && service.rowHotkeys[tinycast] == nil
+                     && service.rowShortcuts[tinycast] == shortcut && service.panel == nil,
+                     "disabling Tinycast releases its key and cancels warm-up while preserving the binding")
+
         bind([:])
         bind([app: shortcut])
         suite.expect(Fixture.Queue.pending.isEmpty && service.panel == nil,

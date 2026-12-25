@@ -9,6 +9,7 @@ struct CommandBarSettings: View {
     @ObservedObject private var service = CommandBarService.shared
     @ObservedObject private var secureInput = SecureInputMonitor.shared
     @AppStorage(DefaultsKey.commandBarShortcutEnabled) private var shortcutEnabled = false
+    @AppStorage(DefaultsKey.commandBarTinycastEnabled) private var tinycastEnabled = Defaults.defaultCommandBarTinycastEnabled
     @AppStorage(DefaultsKey.commandBarCompactMode) private var compactMode = false
     @AppStorage(DefaultsKey.commandBarEmojiSkinTone) private var emojiSkinTone = ""
     @AppStorage(DefaultsKey.commandBarEmojiTileSize) private var emojiTileSize = CommandBarEmojiTileSize.medium.rawValue
@@ -27,6 +28,7 @@ struct CommandBarSettings: View {
     @State private var showsFileOptions = false
     @State private var showsLayoutOptions = false
     @State private var showsAppShortcuts = false
+    @State private var tinycastAvailable = false
     /// The take-over the emoji key's toggle is asking about. Shown until the
     /// person accepts (the toggle arms with the take-over written) or declines
     /// (the toggle stays off: a key macOS answers is not taken quietly).
@@ -229,6 +231,8 @@ struct CommandBarSettings: View {
             } header: {
                 Text(text.pageTitle)
             }
+
+            tinycastSection
 
             Section {
                 Button {
@@ -480,6 +484,47 @@ struct CommandBarSettings: View {
         }
     }
 
+    private var tinycastSection: some View {
+        let labels = TinycastStrings(l10n.language)
+        return Section {
+            Toggle(labels.toggle, isOn: $tinycastEnabled)
+                .onChange(of: tinycastEnabled) { _, _ in refreshTinycast() }
+            if tinycastEnabled {
+                if tinycastAvailable {
+                    HStack {
+                        ForEach([TinycastAction.search, .settings], id: \.self) { action in
+                            Button {
+                                TinycastIntegration.open(action)
+                            } label: {
+                                Label(action.title(l10n.language), systemImage: action.symbolName)
+                            }
+                        }
+                    }
+                } else {
+                    HStack {
+                        Text(labels.unavailable)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(FeatureStrings.notchMusicExtras(l10n.language).retry) {
+                            refreshTinycast()
+                        }
+                    }
+                }
+            }
+        } footer: {
+            Text(labels.hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .onAppear { tinycastAvailable = tinycastEnabled && TinycastIntegration.isAvailable }
+    }
+
+    private func refreshTinycast() {
+        tinycastAvailable = tinycastEnabled && TinycastIntegration.isAvailable
+        service.syncWithPreferences()
+        service.noteHubChange()
+    }
+
     // MARK: - The places the person saved
 
     private var links: [CommandBarLink] { CommandBarLinks.decode(linksData) }
@@ -524,7 +569,11 @@ struct CommandBarSettings: View {
     /// invisible and unremovable. An uninstalled hub feature is dropped
     /// instead: its pin is not a leftover id.
     private func title(forKey key: String) -> String {
-        service.entryTitle(forStableKey: key) ?? key
+        if key.hasPrefix(TinycastAction.rowPrefix),
+           let action = TinycastAction.allCases.first(where: { $0.rowID == key }) {
+            return "Tinycast \(action.title(l10n.language))"
+        }
+        return service.entryTitle(forStableKey: key) ?? key
     }
 
     private var named: [NamedRow] {

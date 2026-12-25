@@ -1,0 +1,3 @@
+# Unified diff context is prefixed by one space, including Xcode's tab-indented lines.
+*.patch text eol=lf whitespace=-space-before-tab
+*.sh text eol=lf

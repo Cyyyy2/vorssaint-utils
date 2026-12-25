@@ -68,6 +68,9 @@ enum UninstallerCommandBarCleanupTests {
     class ServiceState {
         typealias UserDefaults = Preferences
         typealias AppFeature = Feature
+        enum TinycastIntegration {
+            static var isEnabled: Bool { Preferences.standard.bool(forKey: DefaultsKey.commandBarTinycastEnabled) }
+        }
         typealias QuickToolHotkey = Hotkey
         typealias SystemShortcutTakeover = Takeover
         typealias DispatchQueue = Queue

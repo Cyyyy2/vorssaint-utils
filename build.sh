@@ -30,11 +30,13 @@ trap 'exit 1' INT TERM HUP
 # bundle id, so it coexists with the official app); --install puts it in /Applications.
 DEV=0
 INSTALL=0
+WITH_TINYCAST=0
 TEST=0
 TEST_ARGS=()
 for arg in "$@"; do
     case "$arg" in
         --dev)     DEV=1 ;;
+        --with-tinycast) WITH_TINYCAST=1 ;;
         --install) INSTALL=1 ;;
         --test)    TEST=1 ;;
         --test-suite=*) TEST=1; TEST_ARGS+=("--suite=${arg#*=}") ;;
@@ -56,6 +58,9 @@ else
     BUILD_VARIANT_FLAGS=()
     APP_OPTIMIZATION_FLAGS=(-O)
     BUILD_CONFIGURATION="release"
+fi
+if (( WITH_TINYCAST )); then
+    BUILD_VARIANT_FLAGS+=(-D VORSSAINT_TINYCAST)
 fi
 FAN_HELPER_ID="$APP_BUNDLE_ID.fan-control"
 # Now Playing is read through /usr/bin/perl loading this library; see
@@ -396,6 +401,7 @@ if (( TEST )); then
         Sources/FinderNewFileExtension/FinderNewFileExtension.swift
         Sources/Vorssaint/Services/Finder/FinderNewFileCreator.swift
         Sources/Vorssaint/Core/CommandBarStrings.swift
+        Sources/Vorssaint/Core/TinycastActions.swift
         Sources/Vorssaint/Core/FeedbackStrings.swift
         Sources/Vorssaint/Core/RadialMenuStrings.swift
         Sources/Vorssaint/Core/MenuBarAppearanceStrings.swift
@@ -842,6 +848,13 @@ xattr -c -r "$STAGE" 2>/dev/null || true
 #      designated requirement across their local builds.
 #   3. Ad-hoc — fresh clone with no identity at all.
 DEVID="$(developer_id_identity)"
+if (( WITH_TINYCAST )); then
+    tinycast_identity="${DEVID:--}"
+    if [[ -z "$DEVID" ]] && legacy_identity_installed; then
+        tinycast_identity="$LEGACY_IDENTITY"
+    fi
+    bash Tools/Tinycast/build.sh "$STAGE" "$APP_BUNDLE_ID" "$tinycast_identity"
+fi
 # Both builds use the same read-only domain for menu presentation; only
 # the bundle identifier differs. File requests are authenticated separately.
 cp "$ENTITLEMENTS" "$STAGE/Contents/Resources/Signing.entitlements"

@@ -38,6 +38,15 @@ enum CommandBarFeatureTests {
         static func linkEntries(_ links: [Int], bar: CommandBarFeatureStrings) -> [CommandBarEntry] { [] }
     }
 
+    enum TinycastCatalog {
+        enum TinycastIntegration {
+            static var isEnabled = false
+            static var opened: TinycastAction?
+            static func open(_ action: TinycastAction) { opened = action }
+        }
+        static func afterBeat(_ work: () -> Void) { work() }
+    }
+
     /// Runs the production answer row and its copy action against a test pasteboard and HUD.
     enum CopyAnswerHost {
         final class Completion {
@@ -204,7 +213,54 @@ enum CommandBarFeatureTests {
         }
     }
 
+    private static func checkTinycast(_ suite: TestSuite) {
+        let host = URL(fileURLWithPath: "/Fixtures/Vorssaint Dev.app", isDirectory: true)
+        let embedded = TinycastTarget.embedded(in: host, hostID: "test.vorssaint.dev")
+        let sonoma = TinycastTarget.sonoma(at: URL(fileURLWithPath: "/Fixtures/Tinycast Sonoma.app", isDirectory: true))
+        suite.expect(embedded.matches(host.appendingPathComponent("Contents/Helpers/Tinycast.app"))
+                     && !embedded.matches(sonoma.applicationURL) && !embedded.matches(nil)
+                     && !embedded.matches(URL(fileURLWithPath: "/Fixtures/Other.app/Contents/Helpers/Tinycast.app")),
+                     "only the helper in the current app belongs to this Tinycast integration")
+        suite.expect(embedded.link(for: .search)?.absoluteString == "test.vorssaint.dev.tinycast://search"
+                     && embedded.link(for: .files)?.absoluteString == "test.vorssaint.dev.tinycast://command/search-files"
+                     && sonoma.link(for: .settings)?.absoluteString == "tinycast-sonoma://settings/general",
+                     "search, command and settings routes use the destination's registered URL scheme")
+        for target in [embedded, sonoma] {
+            suite.expect(TinycastAction.allCases.allSatisfy { action in
+                guard let url = target.link(for: action),
+                      let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+                return parts.query == nil && parts.fragment == nil && parts.user == nil
+                    && parts.port == nil && ["search", "command", "settings"].contains(parts.host ?? "")
+            }, "Tinycast receives only a named action, with no search, clipboard or selection input")
+        }
+
+        typealias Bridge = TinycastCatalog.TinycastIntegration
+        defer {
+            Bridge.isEnabled = false
+            Bridge.opened = nil
+        }
+        suite.expect(TinycastCatalog.rows(.enUS).isEmpty, "disabled Tinycast contributes no commands")
+        Bridge.isEnabled = true
+        let english = TinycastCatalog.rows(.enUS)
+        let keys = Set(TinycastAction.allCases.map(\.rowID))
+        for language in AppLanguage.allCases {
+            let rows = TinycastCatalog.rows(language)
+            suite.expect(rows.count == keys.count && Set(rows.map(\.stableKey)) == keys
+                         && rows.allSatisfy { !$0.title.isEmpty && CommandBarSearch.matches(
+                            title: $0.title, keywords: $0.keywords, query: "Tinycast") },
+                         "Tinycast commands stay searchable with stable identities in \(language)")
+        }
+        let merged = CommandBarCatalogSearch.includingEnglishNames(TinycastCatalog.rows(.zhHans), english: english)
+        let note = merged.first { $0.id == TinycastAction.createNote.rowID }
+        suite.expect(note?.title == TinycastAction.createNote.title(.zhHans)
+                     && note?.englishTitle == TinycastAction.createNote.title(.enUS),
+                     "Chinese and English names resolve to a single Tinycast row")
+        note?.run(nil)
+        suite.expect(Bridge.opened == .createNote, "selecting the note row dispatches the matching action")
+    }
+
     static func run(_ suite: TestSuite) {
+        checkTinycast(suite)
         checkPowerActions(suite)
         checkConfirmationKeys(suite)
         CommandBarMicMuteTests.run(suite)

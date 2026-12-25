@@ -833,6 +833,17 @@ enum CommandBarCatalog {
                     CommandBarService.shared.query = ""
                 }))
         }
+        if TinycastIntegration.isEnabled {
+            for action in TinycastAction.allCases {
+                entries.append(CommandBarEntry(
+                    id: action.rowID,
+                    title: action == .search ? "Tinycast · " + action.title(language) : action.title(language),
+                    subtitle: "Tinycast",
+                    keywords: "Tinycast " + action.rawValue,
+                    icon: .symbol(action.symbolName),
+                    run: { _ in afterBeat { TinycastIntegration.open(action) } }))
+            }
+        }
         let feedback = FeatureStrings.feedback(language)
         entries.append(CommandBarEntry(
             id: "action.feedback.bug",

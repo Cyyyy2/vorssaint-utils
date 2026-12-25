@@ -1,0 +1,43 @@
+name: Vorssaint with Tinycast for Sonoma
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [tinycast]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode 27
+        run: |
+          xcode=$(find -E /Applications -maxdepth 1 -type d -regex '.*/Xcode_27(\.[0-9]+)*\.app' | sort -V | tail -1)
+          export DEVELOPER_DIR="${xcode:-/Applications/Xcode.app}/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -version | grep -E '^Xcode 27([.]|$)'
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+
+      - name: Build and check deployment targets
+        run: ./build.sh --with-tinycast
+
+      - name: Verify the staged app and run tests
+        run: |
+          app=build/stage/Vorssaint.app
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/Vorssaint" --selftest
+          ./build.sh --test-suite=command-bar --test-suite=features
+          ditto -c -k --keepParent "$app" build/Vorssaint-Tinycast-Sonoma-arm64.zip
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          path: build/Vorssaint-Tinycast-Sonoma-arm64.zip
+          archive: false
+          if-no-files-found: error

@@ -1116,6 +1116,13 @@ def main():
                         "    static func build(")
           + "}\n")
     catalog_source = "Sources/Vorssaint/Services/CommandBar/CommandBarCatalog.swift"
+    write("TinycastCommandRows.swift", "import Foundation\n"
+          + declaration("Sources/Vorssaint/Services/CommandBar/TinycastIntegration.swift", "struct TinycastTarget {")
+          + "extension CommandBarFeatureTests.TinycastCatalog {\n"
+          + "static func rows(_ language: AppLanguage) -> [CommandBarEntry] {\n"
+          + "var entries: [CommandBarEntry] = []\n"
+          + declaration(catalog_source, "        if TinycastIntegration.isEnabled {")
+          + "return entries\n}\n}\n")
     write("CommandBarMicrophone.swift", "import Foundation\nimport Combine\n"
           + "extension CommandBarMicMuteTests.CommandBarCatalog {\n"
           + "static func build(automationDenied: Bool) -> [CommandBarEntry] {\n"

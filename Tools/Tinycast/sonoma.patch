@@ -1,0 +1,3336 @@
+diff --git a/Helpers/ClipboardTextHelper/ClipboardTextExtractor.swift b/Helpers/ClipboardTextHelper/ClipboardTextExtractor.swift
+index 3d501bf..353aef6 100644
+--- a/Helpers/ClipboardTextHelper/ClipboardTextExtractor.swift
++++ b/Helpers/ClipboardTextHelper/ClipboardTextExtractor.swift
+@@ -78,6 +78,9 @@ nonisolated enum ClipboardTextExtractor {
+         _ strip: CGImage, keepingCentresIn rows: Range<Double>
+     ) async throws -> String {
+         try Task.checkCancellation()
++        guard #available(macOS 15, *) else {
++            return try recognizeSonomaStrip(strip, keepingCentresIn: rows)
++        }
+         var request = RecognizeTextRequest()
+         request.recognitionLevel = .accurate
+         request.minimumTextHeightFraction = 0
+@@ -92,6 +95,22 @@ nonisolated enum ClipboardTextExtractor {
+             .joined(separator: "\n")
+     }
+
++    private static func recognizeSonomaStrip(
++        _ strip: CGImage, keepingCentresIn rows: Range<Double>
++    ) throws -> String {
++        let request = VNRecognizeTextRequest()
++        request.recognitionLevel = .accurate
++        request.minimumTextHeight = 0
++        request.automaticallyDetectsLanguage = true
++        try VNImageRequestHandler(cgImage: strip, options: [:]).perform([request])
++        try Task.checkCancellation()
++        // VNRecognizedTextObservation uses a normalized lower-left origin.
++        return (request.results ?? [])
++            .filter { rows.contains((1 - Double($0.boundingBox.midY)) * Double(strip.height)) }
++            .compactMap { $0.topCandidates(1).first?.string }
++            .joined(separator: "\n")
++    }
++
+     private static func extractPDF(_ url: URL) async throws -> String {
+         guard let document = PDFDocument(url: url), !document.isLocked else {
+             throw Failure.unreadable
+diff --git a/Helpers/DictationHelper/DictationHelper.swift b/Helpers/DictationHelper/DictationHelper.swift
+index 9bf9204..98aa1f2 100644
+--- a/Helpers/DictationHelper/DictationHelper.swift
++++ b/Helpers/DictationHelper/DictationHelper.swift
+@@ -6,6 +6,7 @@ protocol DictationRecognizer {
+     func transcribe(_ samples: [Float], language: String?) throws -> String
+ }
+
++@available(macOS 15, *)
+ extension QwenRecognizer: DictationRecognizer {}
+ extension ParakeetRecognizer: DictationRecognizer {
+     func transcribe(_ samples: [Float], language: String?) throws -> String {
+@@ -36,9 +37,13 @@ enum DictationHelper {
+                     loaded = nil
+                     do {
+                         recognizer = try autoreleasepool { () throws -> any DictationRecognizer in
+-                            request.model.isQwen
+-                                ? try QwenRecognizer(directory: request.directory)
+-                                : try ParakeetRecognizer(directory: request.directory, model: request.model)
++                            guard DictationModel.supportedCases.contains(request.model) else {
++                                throw DictationInferenceError.incompatibleModel
++                            }
++                            if #available(macOS 15, *), request.model.isQwen {
++                                return try QwenRecognizer(directory: request.directory)
++                            }
++                            return try ParakeetRecognizer(directory: request.directory, model: request.model)
+                         }
+                         loaded = request.model
+                     } catch {
+diff --git a/Helpers/DictationHelper/QwenRecognizer.swift b/Helpers/DictationHelper/QwenRecognizer.swift
+index ae952cc..6f9f14c 100644
+--- a/Helpers/DictationHelper/QwenRecognizer.swift
++++ b/Helpers/DictationHelper/QwenRecognizer.swift
+@@ -2,6 +2,7 @@ import CoreML
+ import DictationCore
+ import Foundation
+
++@available(macOS 15, *)
+ final class QwenRecognizer {
+     private struct Configuration: Decodable {
+         let hiddenSize: Int
+diff --git a/Package.swift b/Package.swift
+index 47caf32..10acc4e 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -5,7 +5,7 @@ import PackageDescription
+ let package = Package(
+     name: "TinycastWorkspace",
+     defaultLocalization: "en",
+-    platforms: [.macOS(.v26)],
++    platforms: [.macOS(.v14)],
+     products: [
+         .library(name: "FileIndexing", targets: ["FileIndexing"]),
+         .library(name: "DictationCore", targets: ["DictationCore"]),
+diff --git a/Packages/CalculatorEngine/Package.swift b/Packages/CalculatorEngine/Package.swift
+index 9645c54..b59b86a 100644
+--- a/Packages/CalculatorEngine/Package.swift
++++ b/Packages/CalculatorEngine/Package.swift
+@@ -5,7 +5,7 @@ import PackageDescription
+ let package = Package(
+     name: "CalculatorEngine",
+     defaultLocalization: "en",
+-    platforms: [.macOS(.v26)],
++    platforms: [.macOS(.v14)],
+     products: [
+         .library(name: "CalculatorEngine", targets: ["CalculatorEngine"])
+     ],
+diff --git a/Packages/CalculatorEngine/Sources/CalculatorEngine/Dates/CalcTimeZone.swift b/Packages/CalculatorEngine/Sources/CalculatorEngine/Dates/CalcTimeZone.swift
+index 8ba2ea1..91953f6 100644
+--- a/Packages/CalculatorEngine/Sources/CalculatorEngine/Dates/CalcTimeZone.swift
++++ b/Packages/CalculatorEngine/Sources/CalculatorEngine/Dates/CalcTimeZone.swift
+@@ -592,9 +592,16 @@ public enum CalcTimeZone {
+             let days = dates.dateComponents([.day], from: from, to: to).day
+         else { return nil }
+         guard days != 0 else { return "" }
++        let locale = calendar.locale ?? Locale(identifier: "en_US")
++        guard #available(macOS 15, *) else {
++            let relative = RelativeDateTimeFormatter()
++            relative.locale = locale
++            relative.calendar = dates
++            relative.dateTimeStyle = .named
++            return " (\(relative.localizedString(from: DateComponents(day: days))))"
++        }
+         var relative = Date.AnchoredRelativeFormatStyle(
+-            anchor: to, presentation: .named, locale: calendar.locale ?? Locale(identifier: "en_US"),
+-            calendar: dates)
++            anchor: to, presentation: .named, locale: locale, calendar: dates)
+         relative.allowedFields = [.day]
+         return " (\(from.formatted(relative)))"
+     }
+diff --git a/Packages/SyntaxHighlighting/Package.swift b/Packages/SyntaxHighlighting/Package.swift
+index e3195ea..134fedd 100644
+--- a/Packages/SyntaxHighlighting/Package.swift
++++ b/Packages/SyntaxHighlighting/Package.swift
+@@ -4,7 +4,7 @@ import PackageDescription
+
+ let package = Package(
+     name: "SyntaxHighlighting",
+-    platforms: [.macOS(.v26)],
++    platforms: [.macOS(.v14)],
+     products: [
+         .library(name: "SyntaxHighlighting", targets: ["SyntaxHighlighting"])
+     ],
+diff --git a/Sources/DictationCore/DictationModel.swift b/Sources/DictationCore/DictationModel.swift
+index bea8c77..87d4b2a 100644
+--- a/Sources/DictationCore/DictationModel.swift
++++ b/Sources/DictationCore/DictationModel.swift
+@@ -15,6 +15,12 @@ public enum DictationModel: String, CaseIterable, Identifiable, Codable, Sendabl
+     case qwenSmall = "qwen-0.6b"
+     case qwenLarge = "qwen-1.7b"
+
++    // The pinned Redux encoder targets Core ML for macOS 15, as does Qwen's stateful decoder.
++    public static let supportedCases: [Self] = {
++        if #available(macOS 15, *) { return allCases }
++        return [.ultra]
++    }()
++
+     public var id: Self { self }
+     public var family: Family {
+         switch self {
+diff --git a/Sources/FileIndexing/Index/FileIndex.swift b/Sources/FileIndexing/Index/FileIndex.swift
+index 958e71a..37c5398 100644
+--- a/Sources/FileIndexing/Index/FileIndex.swift
++++ b/Sources/FileIndexing/Index/FileIndex.swift
+@@ -1,6 +1,6 @@
+ import Foundation
+-import Synchronization
+ import UniformTypeIdentifiers
++import os
+
+ public final class FileIndex: Sendable {
+     /// Past this many changes since the snapshot, a rebuild is cheaper than carrying them.
+@@ -71,8 +71,9 @@ public final class FileIndex: Sendable {
+         }
+     }
+
+-    private let state = Mutex(State())
+-    private let lister = Mutex(FileIndexCrawler.Lister())
++    private let state = OSAllocatedUnfairLock(initialState: State())
++    // The lister's mutable scratch buffers never escape the locked diff.
++    private let lister = OSAllocatedUnfairLock(uncheckedState: FileIndexCrawler.Lister())
+
+     public init() {}
+
+@@ -388,7 +389,7 @@ public final class FileIndex: Sendable {
+         else { return nil }
+
+         var diff = FolderDiff(folder: path, state: current, snapshot: snapshot, policy: policy)
+-        let listed = lister.withLock { lister in
++        let listed = lister.withLockUnchecked { lister in
+             recursive
+                 ? diff.rescan(base: base, prior: prior, using: lister)
+                 : diff.compare(base: base, prior: prior, using: lister)
+@@ -611,7 +612,7 @@ private final class SharedBuffer<Element: BitwiseCopyable>: @unchecked Sendable
+ }
+
+ private final class Gathered: Sendable {
+-    private let storage = Mutex<[TopHits.Hit]>([])
++    private let storage = OSAllocatedUnfairLock<[TopHits.Hit]>(initialState: [])
+
+     func append(_ hits: [TopHits.Hit]) { storage.withLock { $0 += hits } }
+
+diff --git a/Tinycast.xcodeproj/project.pbxproj b/Tinycast.xcodeproj/project.pbxproj
+index 54b01cc..52d22b4 100644
+--- a/Tinycast.xcodeproj/project.pbxproj
++++ b/Tinycast.xcodeproj/project.pbxproj
+@@ -669,6 +669,13 @@
+ 					"@executable_path/../Frameworks",
+ 				);
+ 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
++				OTHER_LDFLAGS = (
++					"$(inherited)",
++					"-weak_framework",
++					FoundationModels,
++					"-weak_framework",
++					Translation,
++				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(TINYCAST_BUNDLE_IDENTIFIER)";
+ 				PRODUCT_MODULE_NAME = Tinycast;
+ 				PRODUCT_NAME = "Tinycast Dev";
+@@ -737,6 +744,13 @@
+ 					"@executable_path/../Frameworks",
+ 				);
+ 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
++				OTHER_LDFLAGS = (
++					"$(inherited)",
++					"-weak_framework",
++					FoundationModels,
++					"-weak_framework",
++					Translation,
++				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(TINYCAST_BUNDLE_IDENTIFIER)";
+ 				PRODUCT_MODULE_NAME = Tinycast;
+ 				PRODUCT_NAME = "$(TINYCAST_PRODUCT_NAME)";
+@@ -804,7 +818,7 @@
+ 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+ 				GCC_WARN_UNUSED_FUNCTION = YES;
+ 				GCC_WARN_UNUSED_VARIABLE = YES;
+-				MACOSX_DEPLOYMENT_TARGET = 26.0;
++				MACOSX_DEPLOYMENT_TARGET = 14.0;
+ 				MARKETING_VERSION = 0.1.0;
+ 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+ 				MTL_FAST_MATH = YES;
+@@ -946,7 +960,7 @@
+ 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+ 				GCC_WARN_UNUSED_FUNCTION = YES;
+ 				GCC_WARN_UNUSED_VARIABLE = YES;
+-				MACOSX_DEPLOYMENT_TARGET = 26.0;
++				MACOSX_DEPLOYMENT_TARGET = 14.0;
+ 				MARKETING_VERSION = 0.1.0;
+ 				MTL_ENABLE_DEBUG_INFO = NO;
+ 				MTL_FAST_MATH = YES;
+@@ -1008,7 +1022,7 @@
+ 					"$(inherited)",
+ 					"DEBUG=1",
+ 				);
+-				MACOSX_DEPLOYMENT_TARGET = 26.0;
++				MACOSX_DEPLOYMENT_TARGET = 14.0;
+ 				MARKETING_VERSION = 0.1.0;
+ 				ONLY_ACTIVE_ARCH = YES;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+@@ -1039,6 +1053,13 @@
+ 					"@executable_path/../Frameworks",
+ 				);
+ 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
++				OTHER_LDFLAGS = (
++					"$(inherited)",
++					"-weak_framework",
++					FoundationModels,
++					"-weak_framework",
++					Translation,
++				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(TINYCAST_BUNDLE_IDENTIFIER)";
+ 				PRODUCT_MODULE_NAME = Tinycast;
+ 				PRODUCT_NAME = "Tinycast Dev E2E";
+diff --git a/Tinycast/App/AppCore.swift b/Tinycast/App/AppCore.swift
+index eb9217f..3d25aff 100644
+--- a/Tinycast/App/AppCore.swift
++++ b/Tinycast/App/AppCore.swift
+@@ -857,8 +857,7 @@ final class AppCore {
+         }
+         return try AIProviderFactory.make(
+             selection: selection, settings: aiSettings, subscription: chatGPTSubscription,
+-            installedAI: installedAI,
+-            guardrails: .permissiveContentTransformations)
++            installedAI: installedAI, transformsUserText: true)
+     }
+
+     // MARK: - Feature switches
+diff --git a/Tinycast/DesignSystem/FormTextArea.swift b/Tinycast/DesignSystem/FormTextArea.swift
+index fa8ddfd..cb76b4d 100644
+--- a/Tinycast/DesignSystem/FormTextArea.swift
++++ b/Tinycast/DesignSystem/FormTextArea.swift
+@@ -3,7 +3,7 @@ import SwiftUI
+
+ struct FormTextArea: NSViewRepresentable {
+     @Binding var text: String
+-    @Binding var selection: TextSelection?
++    @Binding var selection: Range<String.Index>?
+     @Binding var focused: Bool
+     var minimumHeight: CGFloat
+     let label: String
+@@ -78,7 +78,7 @@ struct FormTextArea: NSViewRepresentable {
+                 }
+                 view.breakUndoCoalescing()
+             }
+-            if let selection, case .selection(let range) = selection.indices {
++            if let range = selection {
+                 view.setSelectedRange(NSRange(range, in: text))
+             } else {
+                 view.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+@@ -185,7 +185,7 @@ struct FormTextArea: NSViewRepresentable {
+
+         private func updateSelection(_ view: NSTextView) {
+             guard let range = Range(view.selectedRange(), in: input.text) else { return }
+-            input.selection = TextSelection(range: range)
++            input.selection = range
+         }
+
+         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+diff --git a/Tinycast/DesignSystem/FormTextInput.swift b/Tinycast/DesignSystem/FormTextInput.swift
+index 713c7a5..bfe0982 100644
+--- a/Tinycast/DesignSystem/FormTextInput.swift
++++ b/Tinycast/DesignSystem/FormTextInput.swift
+@@ -1,6 +1,17 @@
+ import AppKit
+ import SwiftUI
+
++extension View {
++    @ViewBuilder
++    func textFieldPointer() -> some View {
++        if #available(macOS 15, *) {
++            pointerStyle(.horizontalText)
++        } else {
++            self
++        }
++    }
++}
++
+ struct FormTextInput: NSViewRepresentable {
+     @Binding var text: String
+     @Binding var focused: Bool
+diff --git a/Tinycast/DesignSystem/GlassEffectView.swift b/Tinycast/DesignSystem/GlassEffectView.swift
+index 6d543b5..dddbadb 100644
+--- a/Tinycast/DesignSystem/GlassEffectView.swift
++++ b/Tinycast/DesignSystem/GlassEffectView.swift
+@@ -1,9 +1,15 @@
+ import SwiftUI
+
+ struct GlassEffectView: NSViewRepresentable {
+-    func makeNSView(context: Context) -> NSGlassEffectView {
+-        NSGlassEffectView()
++    func makeNSView(context: Context) -> NSView {
++        if #available(macOS 26, *) { return NSGlassEffectView() }
++
++        let view = NSVisualEffectView()
++        view.material = .hudWindow
++        view.blendingMode = .behindWindow
++        view.state = .active
++        return view
+     }
+
+-    func updateNSView(_ nsView: NSGlassEffectView, context: Context) {}
++    func updateNSView(_ nsView: NSView, context: Context) {}
+ }
+diff --git a/Tinycast/DesignSystem/IconTile.swift b/Tinycast/DesignSystem/IconTile.swift
+index 071fb05..65f4877 100644
+--- a/Tinycast/DesignSystem/IconTile.swift
++++ b/Tinycast/DesignSystem/IconTile.swift
+@@ -33,9 +33,10 @@ struct IconTile: View {
+     }
+
+     private var glyph: Image {
+-        NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil
++        let resolved = SystemSymbolName.resolve(symbol)
++        return NSImage(systemSymbolName: resolved, accessibilityDescription: nil) == nil
+             ? Image(symbol).renderingMode(.template)
+-            : Image(systemName: symbol)
++            : Image(systemName: resolved)
+     }
+
+     private struct Paint {
+diff --git a/Tinycast/DesignSystem/InlineArgumentFields.swift b/Tinycast/DesignSystem/InlineArgumentFields.swift
+index 501e8d8..85efc75 100644
+--- a/Tinycast/DesignSystem/InlineArgumentFields.swift
++++ b/Tinycast/DesignSystem/InlineArgumentFields.swift
+@@ -159,7 +159,7 @@ private struct ArgumentField: View {
+             .font(metrics.typography.rowTrailing)
+             .tint(Theme.Colors.textPrimary)
+             .clipped()
+-            .pointerStyle(.horizontalText)
++            .textFieldPointer()
+             .onSubmit(onSubmit)
+             .modifier(
+                 ArgumentFieldChrome(
+diff --git a/Tinycast/DesignSystem/PopoverMenu.swift b/Tinycast/DesignSystem/PopoverMenu.swift
+index fb1a8e5..74f6a12 100644
+--- a/Tinycast/DesignSystem/PopoverMenu.swift
++++ b/Tinycast/DesignSystem/PopoverMenu.swift
+@@ -153,7 +153,7 @@ struct PopoverMenu: View {
+             attachedRadius: metrics.size.menuButton / 2)
+         surfaceContent
+             .frame(width: width ?? metrics.size.actionMenuWidth)
+-            .glassEffect(.regular, in: shape)
++            .glassSurface(in: shape)
+             .clipShape(shape)
+     }
+
+diff --git a/Tinycast/DesignSystem/RevealableSecureField.swift b/Tinycast/DesignSystem/RevealableSecureField.swift
+index 0cf5c49..7a530fc 100644
+--- a/Tinycast/DesignSystem/RevealableSecureField.swift
++++ b/Tinycast/DesignSystem/RevealableSecureField.swift
+@@ -15,10 +15,7 @@ struct RevealableSecureField: View {
+     var body: some View {
+         HStack(spacing: Theme.Spacing.sm) {
+             if isRevealed {
+-                TextField(title, text: $text, prompt: prompt)
+-                    .autocorrectionDisabled()
+-                    .writingToolsBehavior(.disabled)
+-                    .focused($focusedField, equals: .plain)
++                revealedField.focused($focusedField, equals: .plain)
+             } else {
+                 SecureField(title, text: $text, prompt: prompt)
+                     .focused($focusedField, equals: .secure)
+@@ -44,6 +41,15 @@ struct RevealableSecureField: View {
+         }
+     }
+
++    @ViewBuilder private var revealedField: some View {
++        let field = TextField(title, text: $text, prompt: prompt).autocorrectionDisabled()
++        if #available(macOS 15, *) {
++            field.writingToolsBehavior(.disabled)
++        } else {
++            field
++        }
++    }
++
+     /// Where keystrokes go, and this control's only while it is editing `text`.
+     private var fieldEditor: NSTextView? {
+         guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor,
+diff --git a/Tinycast/DesignSystem/Scrolling/OverflowFade.swift b/Tinycast/DesignSystem/Scrolling/OverflowFade.swift
+index 5520608..9dfe8ea 100644
+--- a/Tinycast/DesignSystem/Scrolling/OverflowFade.swift
++++ b/Tinycast/DesignSystem/Scrolling/OverflowFade.swift
+@@ -14,7 +14,7 @@ struct OverflowFadeMask: ViewModifier {
+
+     func body(content: Content) -> some View {
+         content
+-            .onScrollGeometryChange(for: Overflow.self) { geo in
++            .observeScrollGeometry(for: Overflow.self) { geo in
+                 Overflow(
+                     top: geo.contentOffset.y + geo.contentInsets.top,
+                     bottom: geo.contentSize.height + geo.contentInsets.bottom
+diff --git a/Tinycast/DesignSystem/Scrolling/ScrollViewport.swift b/Tinycast/DesignSystem/Scrolling/ScrollViewport.swift
+new file mode 100644
+index 0000000..b2588c7
+--- /dev/null
++++ b/Tinycast/DesignSystem/Scrolling/ScrollViewport.swift
+@@ -0,0 +1,120 @@
++import SwiftUI
++
++/// The vertical scroll measurements used by the palette, including its safe-area bars.
++struct ScrollViewport {
++    let contentOffset: CGPoint
++    let contentInsets: EdgeInsets
++    let contentSize: CGSize
++    let containerSize: CGSize
++}
++
++extension View {
++    @ViewBuilder
++    func observeScrollVisibility(threshold: Double = 0.5, _ action: @escaping (Bool) -> Void) -> some View {
++        if #available(macOS 15, *) {
++            onScrollVisibilityChange(threshold: threshold, action)
++        } else {
++            onGeometryChange(for: Bool.self) { geometry in
++                guard let viewport = geometry.bounds(of: .scrollView) else { return true }
++                let row = CGRect(origin: .zero, size: geometry.size)
++                let visible = row.intersection(viewport)
++                return !visible.isEmpty && visible.height >= row.height * threshold
++            } action: { visible in
++                action(visible)
++            }
++        }
++    }
++
++    func observeScrollGeometry<Value: Equatable>(
++        for type: Value.Type, of transform: @escaping (ScrollViewport) -> Value,
++        action: @escaping (Value, Value) -> Void
++    ) -> some View {
++        ScrollMeasurement(content: self, transform: transform, action: action)
++    }
++}
++
++// Keep these overloads local to the two scrolling primitives that use SwiftUI's modifier syntax.
++extension View where Self == EdgeDissolveMask.Content {
++    func onScrollGeometryChange<Value: Equatable>(
++        for type: Value.Type, of transform: @escaping (ScrollViewport) -> Value,
++        action: @escaping (Value, Value) -> Void
++    ) -> some View {
++        observeScrollGeometry(for: type, of: transform, action: action)
++    }
++}
++
++extension View where Self == ThinScrollbar.Content {
++    func scrollIndicators(_ visibility: ScrollIndicatorVisibility) -> ScrollbarSource {
++        ScrollbarSource(content: self, visibility: visibility)
++    }
++}
++
++/// The thumb observes the offset and scroll phase together, with one AppKit observer on Sonoma.
++struct ScrollbarSource: View {
++    let content: ThinScrollbar.Content
++    let visibility: ScrollIndicatorVisibility
++
++    var body: some View {
++        content.scrollIndicators(visibility, axes: [.vertical, .horizontal])
++    }
++
++    func onScrollGeometryChange<Value: Equatable>(
++        for type: Value.Type, of transform: @escaping (ScrollViewport) -> Value,
++        action: @escaping (Value, Value) -> Void
++    ) -> ScrollMeasurement<Self, Value> {
++        ScrollMeasurement(content: self, transform: transform, action: action)
++    }
++}
++
++struct ScrollMeasurement<Content: View, Value: Equatable>: View {
++    enum Activity { case idle, scrolling }
++
++    let content: Content
++    let transform: (ScrollViewport) -> Value
++    let action: (Value, Value) -> Void
++    var activity: ((Activity, Activity) -> Void)?
++    @State private var previous: Value?
++
++    func onScrollPhaseChange(_ change: @escaping (Activity, Activity) -> Void) -> Self {
++        var copy = self
++        copy.activity = change
++        return copy
++    }
++
++    private var scrollingChanged: ((Bool) -> Void)? {
++        guard let activity else { return nil }
++        return { scrolling in
++            activity(scrolling ? .idle : .scrolling, scrolling ? .scrolling : .idle)
++        }
++    }
++
++    var body: some View {
++        if #available(macOS 15, *) {
++            let measured = content.onScrollGeometryChange(for: Value.self) { geometry in
++                transform(ScrollViewport(
++                    contentOffset: geometry.contentOffset, contentInsets: geometry.contentInsets,
++                    contentSize: geometry.contentSize, containerSize: geometry.containerSize))
++            } action: { old, new in
++                action(old, new)
++            }
++            if let activity {
++                measured.onScrollPhaseChange { old, new in
++                    activity(old == .idle ? .idle : .scrolling, new == .idle ? .idle : .scrolling)
++                }
++            } else {
++                measured
++            }
++        } else {
++            content.background {
++                SonomaScrollObserver(onScrolling: scrollingChanged) { viewport in
++                    let value = transform(viewport)
++                    guard previous != value else { return }
++                    let old = previous ?? value
++                    previous = value
++                    action(old, value)
++                }
++                .allowsHitTesting(false)
++            }
++        }
++    }
++}
+diff --git a/Tinycast/DesignSystem/Scrolling/SelectionFollowing.swift b/Tinycast/DesignSystem/Scrolling/SelectionFollowing.swift
+index 00bc846..bb88ba6 100644
+--- a/Tinycast/DesignSystem/Scrolling/SelectionFollowing.swift
++++ b/Tinycast/DesignSystem/Scrolling/SelectionFollowing.swift
+@@ -59,7 +59,7 @@ private struct SelectionFollowing: ViewModifier {
+
+     func body(content: Content) -> some View {
+         content
+-            .onScrollGeometryChange(for: Band.self) {
++            .observeScrollGeometry(for: Band.self) {
+                 Band(insetTop: $0.contentInsets.top, height: $0.containerSize.height)
+             } action: { old, new in
+                 band = new
+diff --git a/Tinycast/DesignSystem/Scrolling/SonomaScrollObserver.swift b/Tinycast/DesignSystem/Scrolling/SonomaScrollObserver.swift
+new file mode 100644
+index 0000000..70b6483
+--- /dev/null
++++ b/Tinycast/DesignSystem/Scrolling/SonomaScrollObserver.swift
+@@ -0,0 +1,149 @@
++import AppKit
++import SwiftUI
++
++/// On macOS 14, the NSClipView reports the same changes as SwiftUI's newer scroll callbacks.
++struct SonomaScrollObserver: NSViewRepresentable {
++    var restore: CGFloat?
++    var onScrolling: ((Bool) -> Void)?
++    let onChange: (ScrollViewport) -> Void
++
++    func makeNSView(context: Context) -> Probe { Probe() }
++
++    func updateNSView(_ view: Probe, context: Context) {
++        if view.observer?.restore != restore { view.pendingOffset = restore }
++        view.observer = self
++        view.scheduleUpdate()
++    }
++
++    static func dismantleNSView(_ view: Probe, coordinator: ()) {
++        view.detach()
++        view.observer = nil
++    }
++
++    final class Probe: NSView {
++        var observer: SonomaScrollObserver?
++        var pendingOffset: CGFloat?
++        private weak var target: NSScrollView?
++        private weak var document: NSView?
++        private var tokens: [NotificationToken] = []
++        private var scheduled = false
++        private var retriesLeft = 0
++
++        override func viewDidMoveToWindow() {
++            super.viewDidMoveToWindow()
++            detach()
++            retriesLeft = 10
++            if window != nil { scheduleUpdate() }
++        }
++
++        override func layout() {
++            super.layout()
++            scheduleUpdate()
++        }
++
++        func detach() {
++            tokens.removeAll()
++            target = nil
++            document = nil
++        }
++
++        // A resize can change both the document and clip within the same SwiftUI layout pass.
++        func scheduleUpdate() {
++            guard !scheduled, window != nil else { return }
++            scheduled = true
++            DispatchQueue.main.async { [weak self] in
++                self?.scheduled = false
++                self?.update()
++            }
++        }
++
++        private func update() {
++            guard let observer, let window else { return }
++            if target?.window !== window || document == nil || target?.documentView !== document {
++                detach()
++                // The background can enter the window before SwiftUI inserts the NSScrollView.
++                guard let scroll = nearbyScrollView(), let document = scroll.documentView else {
++                    guard retriesLeft > 0 else { return }
++                    retriesLeft -= 1
++                    scheduleUpdate()
++                    return
++                }
++                attach(to: scroll, document: document)
++            }
++            guard let scroll = target, let document else { return }
++            let clip = scroll.contentView
++            let insets = clip.contentInsets
++            let frame = document.frame
++            guard clip.bounds.height > 0, frame.height > 0 else { return }
++            if let offset = pendingOffset {
++                pendingOffset = nil
++                var bounds = clip.bounds
++                let y = offset - insets.top
++                bounds.origin.y = clip.isFlipped ? frame.minY + y : frame.maxY - bounds.height - y
++                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
++                scroll.reflectScrolledClipView(clip)
++            }
++            var offset = clip.bounds.origin
++            offset.y = clip.isFlipped ? clip.bounds.minY - frame.minY : frame.maxY - clip.bounds.maxY
++            observer.onChange(ScrollViewport(
++                contentOffset: offset,
++                contentInsets: EdgeInsets(
++                    top: insets.top, leading: insets.left, bottom: insets.bottom, trailing: insets.right),
++                contentSize: frame.size, containerSize: clip.bounds.size))
++        }
++
++        private func attach(to scroll: NSScrollView, document: NSView) {
++            target = scroll
++            self.document = document
++            let clip = scroll.contentView
++            clip.postsBoundsChangedNotifications = true
++            clip.postsFrameChangedNotifications = true
++            document.postsFrameChangedNotifications = true
++            observe(NSView.boundsDidChangeNotification, on: clip) { $0.scheduleUpdate() }
++            observe(NSView.frameDidChangeNotification, on: clip) { $0.scheduleUpdate() }
++            observe(NSView.frameDidChangeNotification, on: document) { $0.scheduleUpdate() }
++            if observer?.onScrolling != nil {
++                observe(NSScrollView.willStartLiveScrollNotification, on: scroll) { $0.observer?.onScrolling?(true) }
++                observe(NSScrollView.didEndLiveScrollNotification, on: scroll) { $0.observer?.onScrolling?(false) }
++            }
++        }
++
++        private func observe(
++            _ name: Notification.Name, on view: NSView, perform: @escaping @MainActor (Probe) -> Void
++        ) {
++            let token = NotificationToken(name, object: view) { [weak self] in
++                if let self { perform(self) }
++            }
++            tokens.append(token)
++        }
++
++        // A background is a sibling of its scroll view. Match its frame to distinguish split panes.
++        private func nearbyScrollView() -> NSScrollView? {
++            guard !bounds.isEmpty else { return nil }
++            var branch: NSView = self
++            while let parent = branch.superview {
++                var candidates: [NSScrollView] = []
++                for sibling in parent.subviews where sibling !== branch {
++                    collectScrollViews(in: sibling, into: &candidates)
++                }
++                if let match = candidates.min(by: { distance(to: $0) < distance(to: $1) }) { return match }
++                branch = parent
++            }
++            return nil
++        }
++
++        private func collectScrollViews(in view: NSView, into candidates: inout [NSScrollView]) {
++            if let scroll = view as? NSScrollView {
++                if bounds.intersects(convert(scroll.bounds, from: scroll)) { candidates.append(scroll) }
++                return
++            }
++            for subview in view.subviews { collectScrollViews(in: subview, into: &candidates) }
++        }
++
++        private func distance(to view: NSScrollView) -> CGFloat {
++            let rect = convert(view.bounds, from: view)
++            return abs(rect.minX - bounds.minX) + abs(rect.maxX - bounds.maxX)
++                + abs(rect.minY - bounds.minY) + abs(rect.maxY - bounds.maxY)
++        }
++    }
++}
+diff --git a/Tinycast/DesignSystem/SymbolImage.swift b/Tinycast/DesignSystem/SymbolImage.swift
+index 88cddfa..acb3439 100644
+--- a/Tinycast/DesignSystem/SymbolImage.swift
++++ b/Tinycast/DesignSystem/SymbolImage.swift
+@@ -9,7 +9,8 @@ struct SymbolImage: View {
+     @Environment(\.colorScheme) private var colorScheme
+
+     var body: some View {
+-        if NSImage(systemSymbolName: name, accessibilityDescription: nil) == nil {
++        let resolved = SystemSymbolName.resolve(name, isDark: colorScheme == .dark)
++        if NSImage(systemSymbolName: resolved, accessibilityDescription: nil) == nil {
+             if monochrome {
+                 Image(name)
+                     .renderingMode(.template)
+@@ -23,7 +24,7 @@ struct SymbolImage: View {
+                     .frame(width: size, height: size)
+             }
+         } else {
+-            let symbol = Image(systemName: SystemSymbolName.resolve(name, isDark: colorScheme == .dark))
++            let symbol = Image(systemName: resolved)
+             Group {
+                 if fitsBounds {
+                     symbol.resizable().scaledToFit().frame(width: size, height: size)
+diff --git a/Tinycast/DesignSystem/Theme.swift b/Tinycast/DesignSystem/Theme.swift
+index b097e09..b902278 100644
+--- a/Tinycast/DesignSystem/Theme.swift
++++ b/Tinycast/DesignSystem/Theme.swift
+@@ -2,8 +2,9 @@ import SwiftUI
+
+ /// Central design tokens; every dark colour is the literal the forced-dark build shipped.
+ enum Theme {
+-    /// macOS 26 glass casts its own shadow; on 27 bare glass has none and needs the window's.
++    /// Only macOS 26 glass adds a shadow on top of the window's.
+     static var glassCastsShadow: Bool {
++        if #unavailable(macOS 26) { return false }
+         if #available(macOS 27, *) { return false }
+         return true
+     }
+@@ -468,7 +469,7 @@ enum Theme {
+         static let night = Color(red: 0.038, green: 0.025, blue: 0.072)
+         static let importItemSelectedFill = Colors.brand.opacity(0.28)
+         static let featureIconFill = Colors.brand.opacity(0.14)
+-        static let emblemInk = Colors.brand.mix(with: .primary, by: 0.40)
++        static let emblemInk = Colors.blend(Colors.brand, with: .primary, by: 0.40)
+         static let featureIconTopEdge = RadialGradient(
+             colors: [emblemInk.opacity(0.34), .clear],
+             center: .top, startRadius: 0, endRadius: featureIconEdgeRadius)
+@@ -608,6 +609,20 @@ enum Theme {
+             Color(nsColor: NSColor(name: nil) { $0.isDark ? dark : light })
+         }
+
++        static func blend(_ color: Color, with other: Color, by fraction: Double) -> Color {
++            if #available(macOS 15, *) { return color.mix(with: other, by: fraction) }
++
++            // Sonoma's RGB blend resolves semantic colors at draw time as the window changes theme.
++            let dynamic = NSColor(name: nil) { appearance in
++                var mixed: NSColor?
++                appearance.performAsCurrentDrawingAppearance {
++                    mixed = NSColor(color).blended(withFraction: fraction, of: NSColor(other))
++                }
++                return mixed ?? NSColor(color)
++            }
++            return Color(nsColor: dynamic)
++        }
++
+         /// The alpha ramp, inverted: white ink over the dark surface, black ink over the light one.
+         static func ramp(dark: Double, light: Double) -> Color {
+             adaptive(dark: .srgbInk(1, alpha: dark), light: .srgbInk(0, alpha: light))
+@@ -751,7 +766,7 @@ enum Theme {
+             case .custom(let red, let green, let blue, let opacity):
+                 color = Color(.sRGB, red: red, green: green, blue: blue, opacity: opacity)
+             }
+-            return vertical(color.mix(with: .white, by: 0.2), color)
++            return vertical(Colors.blend(color, with: .white, by: 0.2), color)
+         }
+
+         private static func tintSwatch(_ preset: SystemIconTheme.Tint.Preset, isDark: Bool) -> UInt32 {
+@@ -808,7 +823,22 @@ enum Theme {
+ }
+
+ extension View {
+-    func frosted(in shape: some Shape) -> some View {
+-        glassEffect(.regular.interactive(), in: shape)
++    @ViewBuilder
++    func glassSurface(in shape: some Shape) -> some View {
++        if #available(macOS 26, *) {
++            glassEffect(.regular, in: shape)
++        } else {
++            background(.regularMaterial, in: shape)
++        }
++    }
++
++    @ViewBuilder
++    func frosted(in shape: some Shape, tint: Color? = nil) -> some View {
++        if #available(macOS 26, *) {
++            glassEffect(.regular.tint(tint).interactive(), in: shape)
++        } else {
++            background(tint ?? .clear, in: shape)
++                .background(.regularMaterial, in: shape)
++        }
+     }
+ }
+diff --git a/Tinycast/Features/AI/Chat/UI/AIChatDetailView.swift b/Tinycast/Features/AI/Chat/UI/AIChatDetailView.swift
+index c2d456c..57623b8 100644
+--- a/Tinycast/Features/AI/Chat/UI/AIChatDetailView.swift
++++ b/Tinycast/Features/AI/Chat/UI/AIChatDetailView.swift
+@@ -163,8 +163,8 @@ private struct AIChatComposer: View {
+         }
+         .padding(Theme.Spacing.md)
+         .background {
+-            Color.clear.glassEffect(
+-                .regular, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
++            Color.clear.glassSurface(
++                in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+         }
+         .animation(.snappy, value: settings.webSearchEnabled)
+     }
+@@ -640,7 +640,7 @@ private struct FindCounter: View {
+         .buttonStyle(.borderless)
+         .padding(.horizontal, Theme.Spacing.lg)
+         .padding(.vertical, Theme.Spacing.sm)
+-        .glassEffect(.regular, in: Capsule())
++        .glassSurface(in: Capsule())
+     }
+ }
+
+@@ -742,7 +742,7 @@ private struct ContextCard: View {
+         }
+         .padding(Theme.Spacing.xl)
+         .frame(width: Theme.Size.chatContextCard, alignment: .leading)
+-        .glassEffect(.regular, in: shape)
++        .glassSurface(in: shape)
+         // Solid under the glass: the card rises over the transcript, whose text must not show through.
+         .background { shape.fill(Theme.Colors.windowSurface) }
+         .shadow(color: Theme.Colors.contextCardShadow, radius: Theme.Spacing.xl, y: Theme.Spacing.xs)
+diff --git a/Tinycast/Features/AI/Chat/UI/AIChatSidebarView.swift b/Tinycast/Features/AI/Chat/UI/AIChatSidebarView.swift
+index 670f82d..afec1f8 100644
+--- a/Tinycast/Features/AI/Chat/UI/AIChatSidebarView.swift
++++ b/Tinycast/Features/AI/Chat/UI/AIChatSidebarView.swift
+@@ -223,7 +223,7 @@ private struct ChatSearchField: View {
+                 .textFieldStyle(.plain)
+                 .labelsHidden()
+                 .focused($focused)
+-                .pointerStyle(.horizontalText)
++                .textFieldPointer()
+             if !query.isEmpty {
+                 Button {
+                     query = ""
+diff --git a/Tinycast/Features/AI/Chat/UI/AIChatWindowChrome.swift b/Tinycast/Features/AI/Chat/UI/AIChatWindowChrome.swift
+index e601bb1..7787d44 100644
+--- a/Tinycast/Features/AI/Chat/UI/AIChatWindowChrome.swift
++++ b/Tinycast/Features/AI/Chat/UI/AIChatWindowChrome.swift
+@@ -63,7 +63,7 @@ final class AIChatWindowChrome: NSObject, WindowChrome, NSToolbarDelegate, NSSea
+         toolbar.delegate = self
+         toolbar.displayMode = .iconOnly
+         toolbar.allowsUserCustomization = false
+-        toolbar.allowsDisplayModeCustomization = false
++        if #available(macOS 15, *) { toolbar.allowsDisplayModeCustomization = false }
+         window.toolbar = toolbar
+
+         installKeyMonitor()
+diff --git a/Tinycast/Features/AI/Chat/UI/ChatTranscriptView.swift b/Tinycast/Features/AI/Chat/UI/ChatTranscriptView.swift
+index 6cf0367..436052e 100644
+--- a/Tinycast/Features/AI/Chat/UI/ChatTranscriptView.swift
++++ b/Tinycast/Features/AI/Chat/UI/ChatTranscriptView.swift
+@@ -81,8 +81,8 @@ struct ChatTranscriptView: View {
+             }
+             .modifier(TranscriptScrollChrome(surface: surface))
+             // Reopened chats start at the latest message; other anchor roles fight the reader.
+-            .defaultScrollAnchor(.bottom, for: .initialOffset)
+-            .onScrollGeometryChange(for: ScrollMark.self) { geometry in
++            .modifier(TranscriptStart(proxy: proxy))
++            .observeScrollGeometry(for: ScrollMark.self) { geometry in
+                 ScrollMark(
+                     offset: geometry.contentOffset.y,
+                     container: geometry.containerSize.height,
+@@ -143,6 +143,18 @@ struct ChatTranscriptView: View {
+     }
+ }
+
++private struct TranscriptStart: ViewModifier {
++    let proxy: ScrollViewProxy
++
++    func body(content: Content) -> some View {
++        if #available(macOS 15, *) {
++            content.defaultScrollAnchor(.bottom, for: .initialOffset)
++        } else {
++            content.onAppear { proxy.scrollTo("ai-transcript-tail", anchor: .bottom) }
++        }
++    }
++}
++
+ /// The dissolve and thin bar are tuned to the palette's floating bars; a window scrolls natively.
+ private struct TranscriptScrollChrome: ViewModifier {
+     let surface: ChatSurface
+diff --git a/Tinycast/Features/AI/PlanUsage/UI/PlanUsageMenuBarController.swift b/Tinycast/Features/AI/PlanUsage/UI/PlanUsageMenuBarController.swift
+index ba845f7..e388611 100644
+--- a/Tinycast/Features/AI/PlanUsage/UI/PlanUsageMenuBarController.swift
++++ b/Tinycast/Features/AI/PlanUsage/UI/PlanUsageMenuBarController.swift
+@@ -110,7 +110,12 @@ final class PlanUsageMenuBarController: NSObject, NSMenuDelegate {
+     private func resetItem(_ credit: PlanUsage.ResetCredit) -> NSMenuItem {
+         let item = item(String(localized: "Reset ChatGPT Limits…"), action: #selector(useResetCredit(_:)))
+         item.representedObject = credit
+-        item.subtitle = String(localized: "\(credit.availableCount) free resets available")
++        let subtitle = String(localized: "\(credit.availableCount) free resets available")
++        if #available(macOS 14.4, *) {
++            item.subtitle = subtitle
++        } else {
++            item.title += " — \(subtitle)"
++        }
+         return item
+     }
+
+diff --git a/Tinycast/Features/AI/Providers/Installed/Service/CodexAppServerClient.swift b/Tinycast/Features/AI/Providers/Installed/Service/CodexAppServerClient.swift
+index 955fca7..7fc54ee 100644
+--- a/Tinycast/Features/AI/Providers/Installed/Service/CodexAppServerClient.swift
++++ b/Tinycast/Features/AI/Providers/Installed/Service/CodexAppServerClient.swift
+@@ -1,5 +1,5 @@
+ import Foundation
+-import Synchronization
++import os
+
+ @MainActor
+ final class CodexAppServerClient {
+@@ -480,10 +480,10 @@ final class CodexAppServerClient {
+ /// A server that stops reading must block this queue, never the main actor and its timeouts.
+ private final class CodexInputWriter: Sendable {
+     final class Write: Sendable {
+-        private let data: Mutex<Data?>
++        private let data: OSAllocatedUnfairLock<Data?>
+
+         init(_ data: Data) {
+-            self.data = Mutex(data)
++            self.data = OSAllocatedUnfairLock(initialState: data)
+         }
+
+         func take() -> Data? {
+diff --git a/Tinycast/Features/AI/Providers/Installed/Service/OpenCodeMCPBridge.swift b/Tinycast/Features/AI/Providers/Installed/Service/OpenCodeMCPBridge.swift
+index 174bd2f..7fb3384 100644
+--- a/Tinycast/Features/AI/Providers/Installed/Service/OpenCodeMCPBridge.swift
++++ b/Tinycast/Features/AI/Providers/Installed/Service/OpenCodeMCPBridge.swift
+@@ -9,7 +9,7 @@ final class OpenCodeMCPBridge {
+     private let failure: (String) -> Void
+     private let bearer = UUID().uuidString + UUID().uuidString
+     private let server = "tinycast_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+-    @ObservationIgnored private var task: Task<Void, Never>?
++    @ObservationIgnored private var listener: LoopbackListener?
+     @ObservationIgnored private var ready: CheckedContinuation<UInt16, Error>?
+     @ObservationIgnored private var stopped = false
+     @ObservationIgnored private var calls = 0
+@@ -28,36 +28,21 @@ final class OpenCodeMCPBridge {
+         self.failure = failure
+     }
+
+-    isolated deinit { task?.cancel() }
+-
+     func start() async throws -> String {
+-        let listener = try NetworkListener(
+-            using: .parameters { TCP() }
+-                .localEndpoint(.hostPort(host: .ipv4(.loopback), port: .any)))
+-        listener.newConnectionLimit = 16
++        guard !stopped, self.listener == nil else { throw CancellationError() }
++        let listener = try LoopbackListener(port: .any)
+         let port = try await withTaskCancellationHandler {
+             try Task.checkCancellation()
+             return try await withCheckedThrowingContinuation { continuation in
++                self.listener = listener
+                 ready = continuation
+-                task = Task { [weak self] in
+-                    do {
+-                        try await listener.onStateUpdate { [weak self] listener, state in
+-                            switch state {
+-                            case .ready:
+-                                guard let port = listener.port?.rawValue else { return }
+-                                self?.ready?.resume(returning: port)
+-                                self?.ready = nil
+-                            case .waiting, .failed:
+-                                self?.fail(URLError(.cannotConnectToHost))
+-                            default: break
+-                            }
+-                        }.run { [weak self] connection in
+-                            defer { listener.newConnectionLimit += 1 }
+-                            await self?.receive(connection)
+-                        }
+-                    } catch {
+-                        self?.fail(error)
+-                    }
++                listener.start(replenish: true) { [weak self] port in
++                    self?.ready?.resume(returning: port.rawValue)
++                    self?.ready = nil
++                } unavailable: { [weak self] in
++                    self?.fail(URLError(.cannotConnectToHost))
++                } receive: { [weak self] connection in
++                    await self?.receive(connection)
+                 }
+             }
+         } onCancel: {
+@@ -76,8 +61,8 @@ final class OpenCodeMCPBridge {
+         ready = nil
+         for waiter in waiting { waiter.resume(throwing: CancellationError()) }
+         waiting = []
+-        task?.cancel()
+-        task = nil
++        listener?.cancel()
++        listener = nil
+     }
+
+     private func fail(_ error: any Error) {
+@@ -88,7 +73,7 @@ final class OpenCodeMCPBridge {
+         failure(error.localizedDescription)
+     }
+
+-    private func receive(_ connection: NetworkConnection<TCP>) async {
++    private func receive(_ connection: NWConnection) async {
+         do {
+             let body = try await withThrowingTaskGroup(of: Data.self) { group in
+                 group.addTask { [weak self] in
+@@ -118,12 +103,13 @@ final class OpenCodeMCPBridge {
+         let status: String
+     }
+
+-    private func read(_ connection: NetworkConnection<TCP>) async throws -> Data {
++    private func read(_ connection: NWConnection) async throws -> Data {
+         var bytes = Data()
+         var bodyStart: Int?
+         var length = 0
+         while true {
+-            let message = try await connection.receive(atLeast: 1, atMost: 8192)
++            let message = try await connection.read(maximumLength: 8192)
++            try Task.checkCancellation()
+             bytes.append(message.content)
+             if bodyStart == nil {
+                 if let separator = bytes.range(of: Data("\r\n\r\n".utf8)) {
+@@ -162,7 +148,7 @@ final class OpenCodeMCPBridge {
+             if let bodyStart, bytes.count >= bodyStart + length {
+                 return Data(bytes[bodyStart..<(bodyStart + length)])
+             }
+-            if message.metadata.endOfStream { throw HTTPFailure(status: "400 Bad Request") }
++            if message.endOfStream { throw HTTPFailure(status: "400 Bad Request") }
+         }
+     }
+
+@@ -263,15 +249,13 @@ final class OpenCodeMCPBridge {
+         ])
+     }
+
+-    private func send(
+-        _ connection: NetworkConnection<TCP>, status: String, body: Data?
+-    ) async throws {
++    private func send(_ connection: NWConnection, status: String, body: Data?) async throws {
+         let body = body ?? Data()
+         var response = Data(
+             ("HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
+                 + "Cache-Control: no-store\r\nConnection: close\r\n"
+                 + "Content-Length: \(body.count)\r\n\r\n").utf8)
+         response.append(body)
+-        try await connection.send(response, endOfStream: true)
++        try await connection.sendFinal(response)
+     }
+ }
+diff --git a/Tinycast/Features/AI/Providers/Model/AppleIntelligence.swift b/Tinycast/Features/AI/Providers/Model/AppleIntelligence.swift
+index 81bd250..dda5949 100644
+--- a/Tinycast/Features/AI/Providers/Model/AppleIntelligence.swift
++++ b/Tinycast/Features/AI/Providers/Model/AppleIntelligence.swift
+@@ -9,7 +9,7 @@ enum AppleIntelligenceStatus: Equatable, Sendable {
+
+     var isAvailable: Bool { self == .available }
+
+-    /// False only when the hardware rules it out, so System Settings has nothing to offer.
++    /// An unsupported system or device cannot enable this route in System Settings.
+     var isSupported: Bool { self != .deviceNotEligible }
+
+     /// `nil` while the model can run, so a caller can treat it as the whole failure condition.
+diff --git a/Tinycast/Features/AI/Providers/Service/AIProviderFactory.swift b/Tinycast/Features/AI/Providers/Service/AIProviderFactory.swift
+index 558b5f2..589dadf 100644
+--- a/Tinycast/Features/AI/Providers/Service/AIProviderFactory.swift
++++ b/Tinycast/Features/AI/Providers/Service/AIProviderFactory.swift
+@@ -1,16 +1,15 @@
+-import FoundationModels
+ import Foundation
+
+ @MainActor
+ enum AIProviderFactory {
+-    /// `guardrails` reaches only the on-device model, the one route that filters locally.
++    /// Only the on-device model needs different guardrails when transforming selected text.
+     static func make(
+         selection: AIModelSelection,
+         settings: AISettingsStore,
+         subscription: ChatGPTSubscriptionManager,
+         installedAI: InstalledAIManager,
+         keyStore: KeychainSecretStore = .aiAPIKeys,
+-        guardrails: SystemLanguageModel.Guardrails = .default,
++        transformsUserText: Bool = false,
+         toolServers: AIToolServerSession? = nil,
+         toolSession: AIToolSession? = nil
+     ) throws -> any AIProvider {
+@@ -23,7 +22,7 @@ enum AIProviderFactory {
+             if let message = AppleIntelligenceProvider.status().message {
+                 throw AIProviderError.unavailable(message)
+             }
+-            return AppleIntelligenceProvider(guardrails: guardrails)
++            return AppleIntelligenceProvider(transformsUserText: transformsUserText)
+         case .codex(let model, let effort):
+             guard settings.enabledInstalledProviders.contains(.codex) else {
+                 throw AIProviderError.unavailable(String(localized: "Codex is disabled in AI Settings."))
+diff --git a/Tinycast/Features/AI/Providers/Service/AppleIntelligenceProvider.swift b/Tinycast/Features/AI/Providers/Service/AppleIntelligenceProvider.swift
+index 15c9834..8d755d9 100644
+--- a/Tinycast/Features/AI/Providers/Service/AppleIntelligenceProvider.swift
++++ b/Tinycast/Features/AI/Providers/Service/AppleIntelligenceProvider.swift
+@@ -3,14 +3,10 @@ import Foundation
+
+ /// The only provider with nothing to configure, so a first run may select it unasked.
+ struct AppleIntelligenceProvider: AIProvider {
+-    /// The caller's, not a constant: the default filter refuses text the reader already wrote.
+-    let guardrails: SystemLanguageModel.Guardrails
+-
+-    init(guardrails: SystemLanguageModel.Guardrails = .default) {
+-        self.guardrails = guardrails
+-    }
++    let transformsUserText: Bool
+
+     static func status() -> AppleIntelligenceStatus {
++        guard #available(macOS 26, *) else { return .deviceNotEligible }
+         switch SystemLanguageModel.default.availability {
+         case .available: return .available
+         case .unavailable(.deviceNotEligible): return .deviceNotEligible
+@@ -24,14 +20,19 @@ struct AppleIntelligenceProvider: AIProvider {
+         AIProviderStream { continuation in
+             // Session and stream are born here: `ResponseStream` is `sending` and cannot cross.
+             let task = Task.detached {
++                let status = Self.status()
++                guard #available(macOS 26, *), status.isAvailable else {
++                    let message = status.message ?? String(localized: "Not available on this Mac.")
++                    continuation.finish(throwing: AIProviderError.unavailable(message))
++                    return
++                }
+                 do {
+-                    if let message = Self.status().message {
+-                        throw AIProviderError.unavailable(message)
+-                    }
+                     let turn = Self.turn(for: request)
+                     guard let prompt = turn.prompt else {
+                         throw AIProviderError.responseFailed(String(localized: "There was nothing to send."))
+                     }
++                    let guardrails: SystemLanguageModel.Guardrails =
++                        transformsUserText ? .permissiveContentTransformations : .default
+                     let session = LanguageModelSession(
+                         model: SystemLanguageModel(guardrails: guardrails),
+                         transcript: turn.transcript)
+@@ -59,6 +60,7 @@ struct AppleIntelligenceProvider: AIProvider {
+     }
+
+     /// Split the way a session takes it: the newest user turn is the prompt, the rest a transcript.
++    @available(macOS 26, *)
+     static func turn(for request: AIRequest) -> (prompt: String?, transcript: Transcript) {
+         var entries: [Transcript.Entry] = []
+         if let instructions = request.instructions, !instructions.isEmpty {
+@@ -89,6 +91,7 @@ struct AppleIntelligenceProvider: AIProvider {
+     }
+
+     /// Plain sentences: the only detail these carry is a `debugDescription` written for a log.
++    @available(macOS 26, *)
+     static func providerError(_ error: LanguageModelSession.GenerationError) -> AIProviderError {
+         switch error {
+         case .exceededContextWindowSize:
+diff --git a/Tinycast/Features/AI/Providers/UI/AIModelOption.swift b/Tinycast/Features/AI/Providers/UI/AIModelOption.swift
+index 4dd022a..0036d89 100644
+--- a/Tinycast/Features/AI/Providers/UI/AIModelOption.swift
++++ b/Tinycast/Features/AI/Providers/UI/AIModelOption.swift
+@@ -6,7 +6,12 @@ struct AIModelOption: Identifiable {
+     let sourceTitle: String
+     let menuIcon: PopoverMenuIcon
+
+-    static let appleIntelligenceIcon = PopoverMenuIcon.symbol("apple.intelligence")
++    static var appleIntelligenceSymbol: String {
++        if #available(macOS 26, *) { return "apple.intelligence" }
++        return "sparkles"
++    }
++
++    static let appleIntelligenceIcon = PopoverMenuIcon.symbol(appleIntelligenceSymbol)
+
+     @MainActor
+     static func availableGroups(
+diff --git a/Tinycast/Features/AI/Settings/AISettingsView.swift b/Tinycast/Features/AI/Settings/AISettingsView.swift
+index b1aebf5..1b7fce7 100644
+--- a/Tinycast/Features/AI/Settings/AISettingsView.swift
++++ b/Tinycast/Features/AI/Settings/AISettingsView.swift
+@@ -73,7 +73,7 @@ struct AISettingsView: View {
+                         }
+                     }
+                 } label: {
+-                    Label(reason, systemImage: "apple.intelligence")
++                    Label(reason, systemImage: AIModelOption.appleIntelligenceSymbol)
+                         .foregroundStyle(.secondary)
+                 }
+             }
+@@ -90,19 +90,22 @@ struct AISettingsView: View {
+         } header: {
+             SettingsSectionHeader(.aiDefault)
+         } footer: {
+-            Text(defaultModelFooter)
+-                .font(.caption)
+-                .foregroundStyle(.secondary)
++            if let defaultModelFooter {
++                Text(defaultModelFooter)
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++            }
+         }
+     }
+
+-    private var defaultModelFooter: String {
+-        if settings.defaultModel?.isOnDevice == true {
+-            return String(localized: "Apple Intelligence runs on this Mac. Nothing leaves it.")
++    private var defaultModelFooter: String? {
++        if let model = settings.defaultModel, !model.isOnDevice {
++            return String(localized: "Only the selected provider is contacted.")
+         }
++        guard #available(macOS 26, *) else { return nil }
+         return settings.defaultModel == nil
+             ? String(localized: "Turn on Apple Intelligence, or add a provider above.")
+-            : String(localized: "Only the selected provider is contacted.")
++            : String(localized: "Apple Intelligence runs on this Mac. Nothing leaves it.")
+     }
+
+     private var appleIntelligenceStatus: AppleIntelligenceStatus? {
+diff --git a/Tinycast/Features/Backup/Settings/BackupSettingsView.swift b/Tinycast/Features/Backup/Settings/BackupSettingsView.swift
+index e459282..fd38c8a 100644
+--- a/Tinycast/Features/Backup/Settings/BackupSettingsView.swift
++++ b/Tinycast/Features/Backup/Settings/BackupSettingsView.swift
+@@ -337,7 +337,7 @@ struct ImportReportView: View {
+         FeatureSetupReview(features: report.setup, showSettings: showSettings)
+         if !report.skipped.isEmpty {
+             Text("Skipped").font(.headline)
+-            ForEach(report.skipped.enumerated(), id: \.offset) { _, item in
++            ForEach(Array(report.skipped.enumerated()), id: \.offset) { _, item in
+                 LabeledContent {
+                     if let feature = item.destination {
+                         Button(feature.title) {
+diff --git a/Tinycast/Features/Calculator/CalculatorCardView.swift b/Tinycast/Features/Calculator/CalculatorCardView.swift
+index 49bc40e..f202195 100644
+--- a/Tinycast/Features/Calculator/CalculatorCardView.swift
++++ b/Tinycast/Features/Calculator/CalculatorCardView.swift
+@@ -127,15 +127,12 @@ private struct RatesFreshness: View {
+             case .unavailable, .checkingCache, .loading:
+                 EmptyView()
+             }
+-            Button("Refresh Exchange Rates", systemImage: "arrow.clockwise") {
+-                core.calculatorCoordinator.refreshRates(feeds)
+-            }
+-            .labelStyle(.iconOnly)
+-            .buttonStyle(.plain)
+-            .symbolEffect(.rotate, options: .repeat(.continuous), isActive: currencyRates.isRefreshing(feeds))
+-            .foregroundStyle(hovered ? .secondary : .tertiary)
+-            .onHover { hovered = $0 }
+-            .help("Refresh Exchange Rates")
++            refreshButton
++                .labelStyle(.iconOnly)
++                .buttonStyle(.plain)
++                .foregroundStyle(hovered ? .secondary : .tertiary)
++                .onHover { hovered = $0 }
++                .help("Refresh Exchange Rates")
+         }
+         .font(metrics.typography.compactKeyCap)
+         .foregroundStyle(.tertiary)
+@@ -143,6 +140,18 @@ private struct RatesFreshness: View {
+         .padding(.bottom, metrics.spacing.md)
+     }
+
++    @ViewBuilder private var refreshButton: some View {
++        let button = Button("Refresh Exchange Rates", systemImage: "arrow.clockwise") {
++            core.calculatorCoordinator.refreshRates(feeds)
++        }
++        let refreshing = currencyRates.isRefreshing(feeds)
++        if #available(macOS 15, *) {
++            button.symbolEffect(.rotate, options: .repeat(.continuous), isActive: refreshing)
++        } else {
++            button.symbolEffect(.pulse, isActive: refreshing)
++        }
++    }
++
+     @MainActor private static let formatter: DateFormatter = {
+         let formatter = DateFormatter()
+         formatter.dateStyle = .medium
+diff --git a/Tinycast/Features/Calculator/RegionNumberFormatMonitor.swift b/Tinycast/Features/Calculator/RegionNumberFormatMonitor.swift
+index ceddb23..af9d39f 100644
+--- a/Tinycast/Features/Calculator/RegionNumberFormatMonitor.swift
++++ b/Tinycast/Features/Calculator/RegionNumberFormatMonitor.swift
+@@ -6,20 +6,14 @@ import Foundation
+ @Observable
+ final class RegionNumberFormatMonitor {
+     private(set) var system = RegionNumberFormatMonitor.read()
+-    @ObservationIgnored private var token: NotificationCenter.ObservationToken?
++    @ObservationIgnored private var token: NotificationToken?
+
+     init() {
+-        token = NotificationCenter.default.addObserver(
+-            of: Locale.self, for: .currentLocaleDidChange
+-        ) { [weak self] _ in
++        token = NotificationToken(NSLocale.currentLocaleDidChangeNotification) { [weak self] in
+             self?.system = Self.read()
+         }
+     }
+
+-    deinit {
+-        if let token { NotificationCenter.default.removeObserver(token) }
+-    }
+-
+     func format(for style: CalcNumberStyle) -> CalcNumberFormat {
+         style == .system ? system : .english
+     }
+diff --git a/Tinycast/Features/CustomCommands/UI/CustomCommandEditorSession.swift b/Tinycast/Features/CustomCommands/UI/CustomCommandEditorSession.swift
+index 2751a57..b7c5c5a 100644
+--- a/Tinycast/Features/CustomCommands/UI/CustomCommandEditorSession.swift
++++ b/Tinycast/Features/CustomCommands/UI/CustomCommandEditorSession.swift
+@@ -27,7 +27,7 @@ final class CustomCommandEditorSession {
+     var requiresConfirmation: Bool
+     var showsConfirmation: Bool
+     var showsOutput: Bool
+-    var selection: TextSelection?
++    var selection: Range<String.Index>?
+     var focusedField: Field = .name
+     var errorMessage: String?
+
+diff --git a/Tinycast/Features/Dictation/Service/DictationAudioDucker.swift b/Tinycast/Features/Dictation/Service/DictationAudioDucker.swift
+index 6b12c66..c547eb9 100644
+--- a/Tinycast/Features/Dictation/Service/DictationAudioDucker.swift
++++ b/Tinycast/Features/Dictation/Service/DictationAudioDucker.swift
+@@ -34,14 +34,10 @@ final class DictationAudioDucker: DictationAudioDucking {
+         fileURL: URL = AppPaths.applicationSupport().appending(path: "dictation-volume.json"),
+         fadeStepDuration: Duration = .milliseconds(30),
+         defaultOutput: @escaping () throws -> Output? = {
+-            try AudioHardwareSystem.shared.defaultOutputDevice.flatMap {
+-                try DictationAudioDucker.output(for: $0)
+-            }
++            try DictationAudioDucker.output()
+         },
+         resolveOutput: @escaping (String) throws -> Output? = { uid in
+-            try AudioHardwareSystem.shared.device(forUID: uid).flatMap {
+-                try DictationAudioDucker.output(for: $0)
+-            }
++            try DictationAudioDucker.output(uid: uid)
+         }
+     ) {
+         self.fileURL = fileURL
+@@ -180,13 +176,20 @@ final class DictationAudioDucker: DictationAudioDucking {
+         }.value
+     }
+
+-    private static func output(for device: AudioHardwareDevice) throws -> Output? {
+-        guard let control = try device.controls.first(where: isMainOutputVolume) else { return nil }
++    private static func output(uid: String? = nil) throws -> Output? {
++        guard #available(macOS 15, *) else {
++            guard let device = try SonomaAudioDevice.output(uid: uid), device.hasMainVolume else { return nil }
++            return Output(deviceUID: try device.uid, read: device.volume, write: device.setVolume)
++        }
++        let system = AudioHardwareSystem.shared
++        let device = if let uid { try system.device(forUID: uid) } else { try system.defaultOutputDevice }
++        guard let device, let control = try device.controls.first(where: isMainOutputVolume) else { return nil }
+         return Output(
+             deviceUID: try device.uid,
+             read: { try control.volumeScalarValue }, write: { try control.setVolumeScalarValue($0) })
+     }
+
++    @available(macOS 15, *)
+     private static func isMainOutputVolume(_ control: AudioHardwareControl) -> Bool {
+         guard (try? control.classID) == kAudioVolumeControlClassID else { return false }
+         func value(for selector: AudioObjectPropertySelector) -> UInt32? {
+diff --git a/Tinycast/Features/Dictation/Service/DictationCoordinator.swift b/Tinycast/Features/Dictation/Service/DictationCoordinator.swift
+index e3ca020..2d722fe 100644
+--- a/Tinycast/Features/Dictation/Service/DictationCoordinator.swift
++++ b/Tinycast/Features/Dictation/Service/DictationCoordinator.swift
+@@ -143,7 +143,19 @@ final class DictationCoordinator {
+     }
+
+     var isEnabled: Bool { settings.dictationEnabled }
+-    var hasModel: Bool { models.isInstalled(settings.dictationModel) }
++    var hasModel: Bool { models.isInstalled(selectedModel) }
++
++    // Keep a model chosen on another OS in preferences until the user changes it.
++    var selectedModel: DictationModel {
++        get {
++            let model = settings.dictationModel
++            return DictationModel.supportedCases.contains(model) ? model : .ultra
++        }
++        set {
++            guard DictationModel.supportedCases.contains(newValue) else { return }
++            settings.dictationModel = newValue
++        }
++    }
+
+     /// A field's own mic: click to start and click to finish, whatever the shortcut's mode or focus.
+     func toggle(into editor: any InjectableTextView) {
+@@ -165,7 +177,7 @@ final class DictationCoordinator {
+     }
+
+     private func begin(target: InjectionTarget?) {
+-        guard models.isInstalled(settings.dictationModel) else {
++        guard hasModel else {
+             field = nil
+             showMessage(String(localized: "Download the dictation model in Settings first"), .danger)
+             return
+@@ -236,7 +248,7 @@ final class DictationCoordinator {
+         liveTask = nil
+         pendingLive?.cancel()
+         let current = token
+-        let model = settings.dictationModel
++        let model = selectedModel
+         let language = settings.dictationLanguage
+         transcriptionTask = Task { [weak self] in
+             guard let self else { return }
+@@ -352,7 +364,7 @@ final class DictationCoordinator {
+         let segment = Array(snapshot[overlap..<end])
+         do {
+             let transcript = try await transcribe(
+-                segment, settings.dictationModel, settings.dictationLanguage)
++                segment, selectedModel, settings.dictationLanguage)
+             guard token == current else { return }
+             liveOffset = end
+             let context = insertionContext()
+diff --git a/Tinycast/Features/Dictation/Service/DictationModelDownloader.swift b/Tinycast/Features/Dictation/Service/DictationModelDownloader.swift
+index 09dd6ea..bdebdc3 100644
+--- a/Tinycast/Features/Dictation/Service/DictationModelDownloader.swift
++++ b/Tinycast/Features/Dictation/Service/DictationModelDownloader.swift
+@@ -2,7 +2,7 @@ import CryptoKit
+ import Darwin
+ import DictationCore
+ import Foundation
+-import Synchronization
++import os
+
+ enum DictationModelDownloader {
+     private struct File: Decodable {
+@@ -140,7 +140,7 @@ enum DictationModelDownloader {
+         private let destination: URL
+         private let responses: AsyncThrowingStream<URLResponse, any Error>.Continuation
+         private let onProgress: @Sendable (Int64) -> Void
+-        private let lastUpdate = Mutex<ContinuousClock.Instant?>(nil)
++        private let lastUpdate = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+
+         init(
+             destination: URL, responses: AsyncThrowingStream<URLResponse, any Error>.Continuation,
+diff --git a/Tinycast/Features/Dictation/Service/DictationModelStore.swift b/Tinycast/Features/Dictation/Service/DictationModelStore.swift
+index 902e75f..54dfb1a 100644
+--- a/Tinycast/Features/Dictation/Service/DictationModelStore.swift
++++ b/Tinycast/Features/Dictation/Service/DictationModelStore.swift
+@@ -82,6 +82,7 @@ final class DictationModelStore {
+     }
+
+     func download(_ model: DictationModel) async throws {
++        guard DictationModel.supportedCases.contains(model) else { throw Failure.unavailable }
+         guard downloading == nil, removing != model else { throw Failure.busy }
+         guard !isInstalled(model) else { return }
+         downloading = model
+diff --git a/Tinycast/Features/Dictation/Settings/DictationSettingsView.swift b/Tinycast/Features/Dictation/Settings/DictationSettingsView.swift
+index ed2b927..5ca1693 100644
+--- a/Tinycast/Features/Dictation/Settings/DictationSettingsView.swift
++++ b/Tinycast/Features/Dictation/Settings/DictationSettingsView.swift
+@@ -12,6 +12,8 @@ struct DictationSettingsView: View {
+     @State private var microphoneAccess = Permissions.microphoneAccess()
+     var body: some View {
+         @Bindable var settings = settings
++        @Bindable var coordinator = coordinator
++        let selectedModel = coordinator.selectedModel
+         return Form {
+             Section {
+                 Toggle(isOn: enabledBinding) {
+@@ -86,41 +88,44 @@ struct DictationSettingsView: View {
+                 }
+
+                 Section {
++                    let families = DictationModel.Family.allCases.filter { family in
++                        DictationModel.supportedCases.contains { $0.family == family }
++                    }
+                     Picker(selection: familyBinding) {
+-                        ForEach(DictationModel.Family.allCases) { family in
++                        ForEach(families) { family in
+                             Text(family.rawValue).tag(family)
+                         }
+                     } label: {
+                         SettingsRowTitle(.dictationModel, "Engine")
+-                        Text(
+-                            settings.dictationModel.family.summary + " · " + settings.dictationModel.coverage)
++                        Text(selectedModel.family.summary + " · " + selectedModel.coverage)
+                     }
+-                    Picker(selection: $settings.dictationModel) {
+-                        ForEach(
+-                            DictationModel.allCases.filter { $0.family == settings.dictationModel.family }
+-                        ) { model in
++                    .disabled(families.count == 1)
++                    let variants = DictationModel.supportedCases.filter { $0.family == selectedModel.family }
++                    Picker(selection: $coordinator.selectedModel) {
++                        ForEach(variants) { model in
+                             Text(model.variantTitle).tag(model)
+                         }
+                     } label: {
+                         SettingsRowTitle(.dictationModel, "Model")
+-                        Text(settings.dictationModel.summary)
++                        Text(selectedModel.summary)
+                     }
++                    .disabled(variants.count == 1)
+
+-                    let installed = models.isInstalled(settings.dictationModel)
+-                    let downloading = models.downloading == settings.dictationModel
++                    let installed = models.isInstalled(selectedModel)
++                    let downloading = models.downloading == selectedModel
+                     if downloading {
+                         DownloadProgressView(models: models) { mainApp.send(.cancelDictationDownload) }
+                     } else {
+                         LabeledContent {
+                             if installed {
+-                                Button("Remove") { removeModel(settings.dictationModel) }
++                                Button("Remove") { removeModel(selectedModel) }
+                                     .disabled(
+                                         models.transcribing || models.removing != nil)
+                             } else {
+-                                Button("Download") { downloadModel(settings.dictationModel) }
++                                Button("Download") { downloadModel(selectedModel) }
+                                     .disabled(
+                                         models.downloading != nil
+-                                            || models.removing == settings.dictationModel)
++                                            || models.removing == selectedModel)
+                             }
+                         } label: {
+                             Text(
+@@ -131,7 +136,7 @@ struct DictationSettingsView: View {
+                             Text(modelDescription)
+                         }
+                     }
+-                    if settings.dictationModel.isQwen, installed {
++                    if selectedModel.isQwen, installed {
+                         Picker(selection: languageBinding) {
+                             Text(LocalizedStringResource("dictation-language-auto", defaultValue: "Auto"))
+                                 .tag("")
+@@ -214,14 +219,14 @@ struct DictationSettingsView: View {
+                 if settings.dictationEnabled { microphones = DictationCapture.microphones }
+             }
+         }
+-        .task(id: settings.dictationEnabled ? settings.dictationModel : nil) {
++        .task(id: settings.dictationEnabled ? selectedModel : nil) {
+             modelSize = nil
+             guard settings.dictationEnabled else { return }
+             mainApp.send(.refreshDictationModels)
+-            await refreshModelSize(settings.dictationModel)
++            await refreshModelSize(selectedModel)
+         }
+         .onChange(of: models.installed) {
+-            Task { await refreshModelSize(settings.dictationModel) }
++            Task { await refreshModelSize(selectedModel) }
+         }
+     }
+
+@@ -242,9 +247,9 @@ struct DictationSettingsView: View {
+
+     private var familyBinding: Binding<DictationModel.Family> {
+         Binding(
+-            get: { settings.dictationModel.family },
++            get: { coordinator.selectedModel.family },
+             set: {
+-                settings.dictationModel = $0 == .parakeet ? .redux : .qwenSmall
++                coordinator.selectedModel = $0 == .parakeet ? .redux : .qwenSmall
+             })
+     }
+
+@@ -257,7 +262,7 @@ struct DictationSettingsView: View {
+     }
+
+     private var modelDescription: String {
+-        let approximate = Int64(settings.dictationModel.approximateInstalledMegabytes) * 1_000_000
++        let approximate = Int64(coordinator.selectedModel.approximateInstalledMegabytes) * 1_000_000
+         return modelSize.map {
+             String(localized: "\(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) on disk")
+         } ?? String(localized: "About \(approximate.formatted(.byteCount(style: .file))) on disk")
+@@ -310,7 +315,7 @@ struct DictationSettingsView: View {
+
+     private func refreshModelSize(_ model: DictationModel) async {
+         let size = await coordinator.models.installedSize(model)
+-        if !Task.isCancelled, settings.dictationModel == model { modelSize = size }
++        if !Task.isCancelled, coordinator.selectedModel == model { modelSize = size }
+     }
+
+     private func downloadModel(_ model: DictationModel) {
+diff --git a/Tinycast/Features/Dictation/UI/DictationPanel.swift b/Tinycast/Features/Dictation/UI/DictationPanel.swift
+index f86d283..0f3bfcd 100644
+--- a/Tinycast/Features/Dictation/UI/DictationPanel.swift
++++ b/Tinycast/Features/Dictation/UI/DictationPanel.swift
+@@ -70,7 +70,7 @@ private struct DictationPanelView: View {
+             }
+         }
+         .frame(width: Theme.Size.dictationPanel.width, height: Theme.Size.dictationPanel.height)
+-        .glassEffect(.regular, in: .capsule)
++        .glassSurface(in: .capsule)
+     }
+ }
+
+diff --git a/Tinycast/Features/Extensions/Service/ExtensionAudioOutput.swift b/Tinycast/Features/Extensions/Service/ExtensionAudioOutput.swift
+index fc61638..a7e8113 100644
+--- a/Tinycast/Features/Extensions/Service/ExtensionAudioOutput.swift
++++ b/Tinycast/Features/Extensions/Service/ExtensionAudioOutput.swift
+@@ -3,16 +3,30 @@ import Foundation
+
+ nonisolated enum ExtensionAudioOutput {
+     @concurrent static func devices() async throws -> [ExtensionWire.AudioOutput] {
++        guard #available(macOS 15, *) else {
++            let current = try SonomaAudioDevice.output()?.uid
++            return try SonomaAudioDevice.devices().compactMap { device in
++                try Task.checkCancellation()
++                do {
++                    guard try device.canBeDefaultOutputDevice else { return nil }
++                    let uid = try device.uid
++                    return .init(uid: uid, name: try device.name, isDefault: uid == current)
++                } catch let error as SonomaAudioDevice.Failure where failure(error.status) == .deviceUnavailable {
++                    return nil
++                }
++            }
++        }
+         let system = AudioHardwareSystem.shared
+         let current = try system.defaultOutputDevice?.uid
++        let devices = try system.devices
+         var outputs: [ExtensionWire.AudioOutput] = []
+-        for device in try system.devices {
++        for device in devices {
+             try Task.checkCancellation()
+             do {
+                 guard try device.canBeDefaultOutputDevice else { continue }
+                 let uid = try device.uid
+                 outputs.append(.init(uid: uid, name: try device.name, isDefault: uid == current))
+-            } catch let error as AudioHardwareError where failure(error) == .deviceUnavailable {
++            } catch let error as AudioHardwareError where failure(error.error) == .deviceUnavailable {
+                 continue
+             }
+         }
+@@ -20,15 +34,22 @@ nonisolated enum ExtensionAudioOutput {
+     }
+
+     @concurrent static func select(uid: String) async throws {
++        guard !uid.isEmpty else { throw ExtensionWire.HostCallError.deviceUnavailable }
++        guard #available(macOS 15, *) else {
++            guard let device = try SonomaAudioDevice.output(uid: uid), try device.canBeDefaultOutputDevice
++            else { throw ExtensionWire.HostCallError.deviceUnavailable }
++            try Task.checkCancellation()
++            return try device.select()
++        }
+         let system = AudioHardwareSystem.shared
+-        guard !uid.isEmpty, let device = try system.device(forUID: uid), try device.canBeDefaultOutputDevice
++        guard let device = try system.device(forUID: uid), try device.canBeDefaultOutputDevice
+         else { throw ExtensionWire.HostCallError.deviceUnavailable }
+         try Task.checkCancellation()
+         try system.setDefaultOutputDevice(device)
+     }
+
+-    static func failure(_ error: AudioHardwareError) -> ExtensionWire.HostCallError {
+-        switch error.error {
++    static func failure(_ status: OSStatus) -> ExtensionWire.HostCallError {
++        switch status {
+         case kAudioHardwareBadDeviceError, kAudioHardwareBadObjectError: .deviceUnavailable
+         case kAudioDevicePermissionsError: .permissionOff
+         default: .failure(message: "Core Audio could not complete the output device request.")
+diff --git a/Tinycast/Features/Extensions/Service/ExtensionDataImage.swift b/Tinycast/Features/Extensions/Service/ExtensionDataImage.swift
+index e420530..4516d5f 100644
+--- a/Tinycast/Features/Extensions/Service/ExtensionDataImage.swift
++++ b/Tinycast/Features/Extensions/Service/ExtensionDataImage.swift
+@@ -1,6 +1,6 @@
+ import Foundation
+ import ImageIO
+-import Synchronization
++import os
+ import UniformTypeIdentifiers
+
+ nonisolated enum ExtensionDataImage {
+@@ -330,7 +330,7 @@ nonisolated enum ExtensionDataImage {
+     }
+
+     private final class Cancellation: Sendable {
+-        private let flag = Mutex(false)
++        private let flag = OSAllocatedUnfairLock(initialState: false)
+         var isCancelled: Bool { flag.withLock { $0 } }
+
+         func cancel() { flag.withLock { $0 = true } }
+diff --git a/Tinycast/Features/Extensions/Service/ExtensionHostCallRunner.swift b/Tinycast/Features/Extensions/Service/ExtensionHostCallRunner.swift
+index f2449d0..fe7d366 100644
+--- a/Tinycast/Features/Extensions/Service/ExtensionHostCallRunner.swift
++++ b/Tinycast/Features/Extensions/Service/ExtensionHostCallRunner.swift
+@@ -463,9 +463,12 @@ struct ExtensionHostCallRunner {
+                 return cancellation
+             } catch let error as ExtensionWire.HostCallError {
+                 return .failure(error)
+-            } catch let error as AudioHardwareError {
+-                return .failure(ExtensionAudioOutput.failure(error))
++            } catch let error as SonomaAudioDevice.Failure {
++                return .failure(ExtensionAudioOutput.failure(error.status))
+             } catch {
++                if #available(macOS 15, *), let hardware = error as? AudioHardwareError {
++                    return .failure(ExtensionAudioOutput.failure(hardware.error))
++                }
+                 return .failure(.failure(message: "Tinycast could not complete the request."))
+             }
+         }
+diff --git a/Tinycast/Features/Extensions/Service/ExtensionProcessSystem.swift b/Tinycast/Features/Extensions/Service/ExtensionProcessSystem.swift
+index 39c2223..b83b4b4 100644
+--- a/Tinycast/Features/Extensions/Service/ExtensionProcessSystem.swift
++++ b/Tinycast/Features/Extensions/Service/ExtensionProcessSystem.swift
+@@ -7,6 +7,14 @@ nonisolated enum ExtensionProcessSystem {
+
+     private static let hostBundle = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
+
++    // Early Sonoma lacks this symbol. A PID alone cannot identify the approved process.
++    private typealias Signal = @convention(c) (UnsafeMutablePointer<audit_token_t>, Int32) -> Int32
++    private static let signalWithToken: Signal? = {
++        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
++        guard let symbol = dlsym(rtldDefault, "proc_signal_with_audittoken") else { return nil }
++        return unsafeBitCast(symbol, to: Signal.self)
++    }()
++
+     struct Target: Sendable {
+         let instance: ExtensionWire.ProcessInstance
+         let executable: URL
+@@ -20,6 +28,7 @@ nonisolated enum ExtensionProcessSystem {
+
+     @concurrent static func capture(_ pid: pid_t) async -> Lookup {
+         guard pid > 1, pid != getpid() else { return .unavailable(.protected) }
++        guard signalWithToken != nil else { return .unavailable(.unsupported) }
+         let user = getuid()
+         guard user != 0, user == geteuid() else { return .unavailable(.protected) }
+         guard let before = info(for: pid) else { return .unavailable(unavailable(errno)) }
+@@ -49,8 +58,9 @@ nonisolated enum ExtensionProcessSystem {
+     }
+
+     static func signal(_ target: Target, force: Bool) -> Outcome {
++        guard let signalWithToken else { return .unsupported }
+         var token = target.auditToken
+-        let result = proc_signal_with_audittoken(&token, force ? SIGKILL : SIGTERM)
++        let result = signalWithToken(&token, force ? SIGKILL : SIGTERM)
+         return result == 0 ? .requested : unavailable(result)
+     }
+
+diff --git a/Tinycast/Features/Extensions/Service/ExtensionSession.swift b/Tinycast/Features/Extensions/Service/ExtensionSession.swift
+index 7b78be2..91f19d4 100644
+--- a/Tinycast/Features/Extensions/Service/ExtensionSession.swift
++++ b/Tinycast/Features/Extensions/Service/ExtensionSession.swift
+@@ -126,7 +126,7 @@ final class ExtensionSession {
+     }
+
+     #if DEBUG
+-        var standardErrorOutput: String? { standardError?.withLock(\.self).text }
++        var standardErrorOutput: String? { standardError?.withLock { $0 }.text }
+     #endif
+
+     private nonisolated static let logger = Logger(
+@@ -612,7 +612,7 @@ final class ExtensionSession {
+                 return
+             }
+             handle.readabilityHandler = nil
+-            let text = tail.withLock(\.self).text
++            let text = tail.withLock { $0 }.text
+             guard !text.isEmpty else { return }
+             logger.debug("\(extensionID, privacy: .public) wrote: \(text, privacy: .private)")
+         }
+diff --git a/Tinycast/Features/Extensions/Service/ExtensionTimeWakeup.swift b/Tinycast/Features/Extensions/Service/ExtensionTimeWakeup.swift
+index bc872d4..b2e0c63 100644
+--- a/Tinycast/Features/Extensions/Service/ExtensionTimeWakeup.swift
++++ b/Tinycast/Features/Extensions/Service/ExtensionTimeWakeup.swift
+@@ -5,9 +5,7 @@ final class ExtensionTimeWakeup {
+     private let now: () -> Date
+     private let fire: () -> Void
+     private var timer: Timer?
+-    private var wake: NotificationCenter.ObservationToken?
+-    private var clockChange: NotificationCenter.ObservationToken?
+-    private var zoneChange: NotificationCenter.ObservationToken?
++    private var observers: [NotificationToken] = []
+
+     init(now: @escaping () -> Date, fire: @escaping () -> Void) {
+         self.now = now
+@@ -34,27 +32,20 @@ final class ExtensionTimeWakeup {
+             RunLoop.main.add(timer, forMode: .common)
+             self.timer = timer
+         }
+-        guard wake == nil else { return }
++        guard observers.isEmpty else { return }
+         let workspace = NSWorkspace.shared
+-        wake = workspace.notificationCenter.addObserver(of: workspace, for: .didWake) { [weak self] _ in
+-            self?.fire()
+-        }
+-        clockChange = NotificationCenter.default.addObserver(
+-            of: Date.self, for: .systemClockDidChange
+-        ) { [weak self] _ in self?.fire() }
+-        zoneChange = NotificationCenter.default.addObserver(
+-            of: TimeZone.self, for: .systemTimeZoneDidChange
+-        ) { [weak self] _ in self?.fire() }
++        let changed: @MainActor @Sendable () -> Void = { [weak self] in self?.fire() }
++        observers = [
++            NotificationToken(
++                NSWorkspace.didWakeNotification, center: workspace.notificationCenter, onChange: changed),
++            NotificationToken(.NSSystemClockDidChange, onChange: changed),
++            NotificationToken(.NSSystemTimeZoneDidChange, onChange: changed)
++        ]
+     }
+
+     func stop() {
+         timer?.invalidate()
+         timer = nil
+-        if let wake { NSWorkspace.shared.notificationCenter.removeObserver(wake) }
+-        if let clockChange { NotificationCenter.default.removeObserver(clockChange) }
+-        if let zoneChange { NotificationCenter.default.removeObserver(zoneChange) }
+-        wake = nil
+-        clockChange = nil
+-        zoneChange = nil
++        observers.removeAll()
+     }
+ }
+diff --git a/Tinycast/Features/Extensions/Settings/ExtensionsSettingsView.swift b/Tinycast/Features/Extensions/Settings/ExtensionsSettingsView.swift
+index f78a735..f4bf844 100644
+--- a/Tinycast/Features/Extensions/Settings/ExtensionsSettingsView.swift
++++ b/Tinycast/Features/Extensions/Settings/ExtensionsSettingsView.swift
+@@ -132,10 +132,11 @@ import SwiftUI
+                             Text(verbatim: log.output)
+                                 .font(.callout.monospaced())
+                                 .textSelection(.enabled)
+-                                .frame(maxWidth: .infinity, alignment: .leading)
++                                .frame(
++                                    maxWidth: .infinity, minHeight: Theme.Size.developerLogHeight,
++                                    alignment: .topLeading)
+                         }
+                         .defaultScrollAnchor(.bottom)
+-                        .defaultScrollAnchor(.topLeading, for: .alignment)
+                         .frame(height: Theme.Size.developerLogHeight)
+                     }
+                 } else {
+diff --git a/Tinycast/Features/Extensions/UI/Collections/ExtensionDetailView.swift b/Tinycast/Features/Extensions/UI/Collections/ExtensionDetailView.swift
+index f202ac2..3f0eb61 100644
+--- a/Tinycast/Features/Extensions/UI/Collections/ExtensionDetailView.swift
++++ b/Tinycast/Features/Extensions/UI/Collections/ExtensionDetailView.swift
+@@ -67,7 +67,16 @@ struct ExtensionDetailView: View {
+             }
+         }
+         if let noteScroll {
+-            content.modifier(ExtensionScrollOffset(restore: restoredOffset, noteOffset: noteScroll))
++            if #available(macOS 15, *) {
++                content.modifier(ExtensionScrollOffset(restore: restoredOffset, noteOffset: noteScroll))
++            } else {
++                content.background {
++                    SonomaScrollObserver(restore: restoredOffset) { viewport in
++                        noteScroll(max(0, viewport.contentOffset.y + viewport.contentInsets.top))
++                    }
++                    .allowsHitTesting(false)
++                }
++            }
+         } else {
+             content
+         }
+diff --git a/Tinycast/Features/Extensions/UI/Collections/ExtensionScroll.swift b/Tinycast/Features/Extensions/UI/Collections/ExtensionScroll.swift
+index 7dadd59..9f58951 100644
+--- a/Tinycast/Features/Extensions/UI/Collections/ExtensionScroll.swift
++++ b/Tinycast/Features/Extensions/UI/Collections/ExtensionScroll.swift
+@@ -36,7 +36,7 @@ struct ExtensionPageFooter: View {
+             Color.clear
+                 .frame(height: 1)
+                 .accessibilityHidden(true)
+-                .onScrollVisibilityChange { visible in
++                .observeScrollVisibility { visible in
+                     if visible { session.loadNextPage(request) }
+                 }
+                 .id(request)
+@@ -55,6 +55,7 @@ struct ExtensionScroll: ViewModifier {
+     }
+ }
+
++@available(macOS 15, *)
+ struct ExtensionScrollOffset: ViewModifier {
+     let restore: CGFloat?
+     let noteOffset: (CGFloat) -> Void
+diff --git a/Tinycast/Features/Extensions/UI/ExtensionBundle+Image.swift b/Tinycast/Features/Extensions/UI/ExtensionBundle+Image.swift
+index a88a7aa..934766d 100644
+--- a/Tinycast/Features/Extensions/UI/ExtensionBundle+Image.swift
++++ b/Tinycast/Features/Extensions/UI/ExtensionBundle+Image.swift
+@@ -32,7 +32,7 @@ extension ExtensionBundle {
+     ) -> NSImage? {
+         switch source {
+         case .symbol(let name):
+-            NSImage(systemSymbolName: name, accessibilityDescription: nil)?
++            NSImage(systemSymbolName: SystemSymbolName.resolve(name), accessibilityDescription: nil)?
+                 .withSymbolConfiguration(.init(textStyle: .body))
+         case .asset, .dataFile:
+             thumbnail.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+diff --git a/Tinycast/Features/Extensions/UI/ExtensionImageView.swift b/Tinycast/Features/Extensions/UI/ExtensionImageView.swift
+index bd8e0e5..40c9f08 100644
+--- a/Tinycast/Features/Extensions/UI/ExtensionImageView.swift
++++ b/Tinycast/Features/Extensions/UI/ExtensionImageView.swift
+@@ -240,7 +240,7 @@ private struct ExtensionPicture: View {
+             }
+         }
+         .frame(width: size.width, height: size.height)
+-        .onScrollVisibilityChange(threshold: 0.1) { visible in isVisible = visible }
++        .observeScrollVisibility(threshold: 0.1) { visible in isVisible = visible }
+         .onDisappear {
+             isVisible = false
+             result = nil
+diff --git a/Tinycast/Features/Extensions/UI/ExtensionStatusItemController.swift b/Tinycast/Features/Extensions/UI/ExtensionStatusItemController.swift
+index 033ea00..0986ed8 100644
+--- a/Tinycast/Features/Extensions/UI/ExtensionStatusItemController.swift
++++ b/Tinycast/Features/Extensions/UI/ExtensionStatusItemController.swift
+@@ -343,7 +343,11 @@ final class ExtensionStatusItemController: NSObject, NSMenuDelegate {
+
+     private func menuItem(_ title: String, subtitle: String?, image: ExtensionUI.Image?) -> NSMenuItem {
+         let menuItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+-        menuItem.subtitle = subtitle
++        if #available(macOS 14.4, *) {
++            menuItem.subtitle = subtitle
++        } else if let subtitle, !subtitle.isEmpty {
++            menuItem.title += " — \(subtitle)"
++        }
+         if let image {
+             menuItem.image = menuImage(image)
+             if Artwork.Source(image) != nil { menuArtwork.append((menuItem, image)) }
+diff --git a/Tinycast/Features/Extensions/UI/Markdown/MarkdownText.swift b/Tinycast/Features/Extensions/UI/Markdown/MarkdownText.swift
+index 5ab7824..64f88ad 100644
+--- a/Tinycast/Features/Extensions/UI/Markdown/MarkdownText.swift
++++ b/Tinycast/Features/Extensions/UI/Markdown/MarkdownText.swift
+@@ -57,7 +57,7 @@ private struct MarkdownLineText: View {
+                 if let loaded, loaded.request == request { loaded.images } else { [MarkdownImage: Image]() }
+             MarkdownInline.typeset(parts, metrics, images: badges)
+                 .fixedSize(horizontal: false, vertical: true)
+-                .onScrollVisibilityChange(threshold: 0.1) { visible = $0 }
++                .observeScrollVisibility(threshold: 0.1) { visible = $0 }
+                 .onDisappear {
+                     visible = false
+                     loaded = nil
+diff --git a/Tinycast/Features/FileSearch/Model/FileSearchPreviewKind.swift b/Tinycast/Features/FileSearch/Model/FileSearchPreviewKind.swift
+index 8fa2aef..e2b37ce 100644
+--- a/Tinycast/Features/FileSearch/Model/FileSearchPreviewKind.swift
++++ b/Tinycast/Features/FileSearch/Model/FileSearchPreviewKind.swift
+@@ -37,7 +37,7 @@ enum FileSearchPreviewKind: Equatable, Sendable {
+     static func isText(_ bytes: Data, isWholeFile: Bool) -> Bool {
+         guard !bytes.contains(0) else { return false }
+         let checked = isWholeFile ? bytes : bytes.dropLast(cutCharacterLength(bytes))
+-        return String(validating: checked, as: UTF8.self) != nil
++        return String(data: checked, encoding: .utf8) != nil
+     }
+
+     /// The bytes of a trailing multi-byte character that is missing its continuation bytes.
+diff --git a/Tinycast/Features/HotKeys/Service/HyperKeyTap.swift b/Tinycast/Features/HotKeys/Service/HyperKeyTap.swift
+index 364510f..11d2947 100644
+--- a/Tinycast/Features/HotKeys/Service/HyperKeyTap.swift
++++ b/Tinycast/Features/HotKeys/Service/HyperKeyTap.swift
+@@ -1,7 +1,7 @@
+ import AppKit
+ import Carbon.HIToolbox
+ @preconcurrency import IOKit.hidsystem
+-import Synchronization
++import os
+
+ // Snapshot the mutable C global `mach_task_self_`, so actor code never reads it raw.
+ private let machTaskSelf = mach_task_self_
+@@ -198,14 +198,14 @@ final class HyperKeyTap {
+             var isRunning = true
+         }
+
+-        private let state: Mutex<State>
++        private let state: OSAllocatedUnfairLock<State>
+         private let deliver: @MainActor @Sendable (HyperKeyRoute, HyperKeyEngine.Effect) -> Void
+
+         init?(
+             engine: HyperKeyEngine,
+             deliver: @escaping @MainActor @Sendable (HyperKeyRoute, HyperKeyEngine.Effect) -> Void
+         ) {
+-            state = Mutex(State(engine: engine))
++            state = OSAllocatedUnfairLock(initialState: State(engine: engine))
+             self.deliver = deliver
+             let events: CGEventMask =
+                 (1 << CGEventType.keyDown.rawValue)
+@@ -220,7 +220,8 @@ final class HyperKeyTap {
+                     callback: hyperKeyTapCallback,
+                     userInfo: Unmanaged.passUnretained(self).toOpaque())
+             else { return nil }
+-            state.withLock { $0.installation = Installation(port: port) }
++            let installation = Installation(port: port)
++            state.withLock { $0.installation = installation }
+             let thread = Thread { [self] in run() }
+             thread.name = "com.tinycast.hyper-key"
+             thread.qualityOfService = .userInteractive
+@@ -281,9 +282,10 @@ final class HyperKeyTap {
+                 else { return }
+                 CFRunLoopAddSource(runLoop, source, .defaultMode)
+                 defer { CFRunLoopRemoveSource(runLoop, source, .defaultMode) }
++                let installation = Installation(port: port, source: source, runLoop: runLoop)
+                 let shouldRun = state.withLock { state in
+                     guard state.isRunning else { return false }
+-                    state.installation = Installation(port: port, source: source, runLoop: runLoop)
++                    state.installation = installation
+                     return true
+                 }
+                 guard shouldRun else { return }
+@@ -309,12 +311,13 @@ final class HyperKeyTap {
+             let flags = event.flags.rawValue
+             let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+             let now = ProcessInfo.processInfo.systemUptime
++            let timestamp = event.timestamp
+             let (route, result, generation) = state.withLock { state in
+                 let route = state.engine.route
+                 let insideSecureInput = keyCode == route?.tapKeyCode && IsSecureEventInputEnabled()
+                 let result = state.engine.handle(
+                     type: type, keyCode: keyCode, flags: flags, isAutorepeat: isAutorepeat, at: now,
+-                    insideSecureInput: insideSecureInput, timestamp: event.timestamp)
++                    insideSecureInput: insideSecureInput, timestamp: timestamp)
+                 return (route, result, state.engine.quickPressGeneration)
+             }
+             if let route, let effect = result.effect {
+diff --git a/Tinycast/Features/HotKeys/UI/ShortcutRecorderPopover.swift b/Tinycast/Features/HotKeys/UI/ShortcutRecorderPopover.swift
+index 9e50f38..9db4381 100644
+--- a/Tinycast/Features/HotKeys/UI/ShortcutRecorderPopover.swift
++++ b/Tinycast/Features/HotKeys/UI/ShortcutRecorderPopover.swift
+@@ -68,8 +68,7 @@ struct ShortcutRecorderPopover: View {
+                     Theme.Spacing.sm
+                         + (placement.caretEdge == .top ? Theme.Size.calloutCaretHeight : 0))
+         }
+-        .glassEffect(
+-            .regular, in: CalloutShape(caretEdge: placement.caretEdge, caretX: placement.caretX))
++        .glassSurface(in: CalloutShape(caretEdge: placement.caretEdge, caretX: placement.caretX))
+     }
+
+     private var state: State {
+diff --git a/Tinycast/Features/Launcher/UI/CompactBar.swift b/Tinycast/Features/Launcher/UI/CompactBar.swift
+index 56c87c6..af78530 100644
+--- a/Tinycast/Features/Launcher/UI/CompactBar.swift
++++ b/Tinycast/Features/Launcher/UI/CompactBar.swift
+@@ -70,23 +70,28 @@ struct CompactBar: View {
+     }
+
+     /// Left unmasked where it can be: any mask also clips the rim glass draws past its shape.
++    @ViewBuilder
+     private func glass(geometry: CompactBarGeometry, revealed: Bool) -> some View {
+         let capsule = Capsule(style: .continuous)
+-        // One container, or the buttons could never bead off the capsule they come out of.
+-        return GlassEffectContainer(spacing: metrics.scaled(BarMotion.blend)) {
+-            ZStack(alignment: .topLeading) {
+-                capsule.fill(.clear)
+-                    .frame(width: geometry.capsuleWidth(revealed: revealed))
+-                    .frame(maxHeight: .infinity)
+-                    .glassEffect(.regular, in: capsule)
+-                    .animation(
+-                        reduceMotion ? nil : BarMotion.capsule.delay(BarMotion.revealDelay),
+-                        value: revealed)
+-                ForEach(Array(commands.enumerated()), id: \.element) { index, command in
+-                    button(command, at: index, geometry: geometry, revealed: revealed)
+-                }
++        let shapes = ZStack(alignment: .topLeading) {
++            capsule.fill(.clear)
++                .frame(width: geometry.capsuleWidth(revealed: revealed))
++                .frame(maxHeight: .infinity)
++                .glassSurface(in: capsule)
++                .animation(
++                    reduceMotion ? nil : BarMotion.capsule.delay(BarMotion.revealDelay),
++                    value: revealed)
++            ForEach(Array(commands.enumerated()), id: \.element) { index, command in
++                button(command, at: index, geometry: geometry, revealed: revealed)
+             }
+-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
++        }
++        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
++
++        if #available(macOS 26, *) {
++            // The buttons can bead off the capsule only when they share a glass container.
++            GlassEffectContainer(spacing: metrics.scaled(BarMotion.blend)) { shapes }
++        } else {
++            shapes
+         }
+     }
+
+@@ -106,10 +111,7 @@ struct CompactBar: View {
+         .accessibilityLabel(command.name)
+         .accessibilityAddTraits(selection == command ? [.isSelected] : [])
+         .accessibilityHidden(!revealed)
+-        .glassEffect(
+-            .regular.tint(selection == command ? Theme.Colors.compactShortcutSelectionTint : nil)
+-                .interactive(), in: .circle
+-        )
++        .frosted(in: .circle, tint: selection == command ? Theme.Colors.compactShortcutSelectionTint : nil)
+         .scaleEffect(revealed ? 1 : BarMotion.parkedScale)
+         .position(revealed ? geometry.center(of: index) : geometry.parked)
+         .allowsHitTesting(revealed)
+diff --git a/Tinycast/Features/MCP/Service/MCPOAuthListener.swift b/Tinycast/Features/MCP/Service/MCPOAuthListener.swift
+index f9daf8c..cf66312 100644
+--- a/Tinycast/Features/MCP/Service/MCPOAuthListener.swift
++++ b/Tinycast/Features/MCP/Service/MCPOAuthListener.swift
+@@ -4,48 +4,43 @@ import Network
+ @MainActor
+ final class MCPOAuthListener {
+     nonisolated static let redirectURI = "http://127.0.0.1:4962/callback"
+-    private var task: Task<Void, Never>?
++    private var listener: LoopbackListener?
++    private var timeoutTask: Task<Void, Never>?
+     private var ready: CheckedContinuation<Void, Error>?
+     private var reply: CheckedContinuation<String, Error>?
+     private var result: Result<String, Error>?
+     private var accepted = false
+
+-    isolated deinit { task?.cancel() }
++    isolated deinit { timeoutTask?.cancel() }
+
+     func start(
+         state: String, issuer: String, requiresIssuer: Bool, timeout: Duration = .seconds(300)
+     ) async throws {
+-        guard result == nil else { throw CancellationError() }
+-        let listener = try NetworkListener(
+-            using: .parameters { TCP() }
+-                .localEndpoint(.hostPort(host: .ipv4(.loopback), port: 4962)))
+-        listener.newConnectionLimit = 16
++        guard result == nil, self.listener == nil else { throw CancellationError() }
++        let listener = try LoopbackListener(port: 4962)
+         try await withTaskCancellationHandler {
+             try Task.checkCancellation()
+             try await withCheckedThrowingContinuation { continuation in
++                self.listener = listener
+                 ready = continuation
+-                task = Task { [weak self] in
+-                    do {
+-                        try await withThrowingTaskGroup(of: Void.self) { group in
+-                            group.addTask { [weak self] in
+-                                try await self?.run(
+-                                    listener, state: state, issuer: issuer, requiresIssuer: requiresIssuer)
+-                            }
+-                            group.addTask {
+-                                try await Task.sleep(for: timeout)
+-                                throw MCPOAuth.Failure.timedOut
+-                            }
+-                            defer { group.cancelAll() }
+-                            _ = try await group.next()
+-                        }
+-                    } catch {
+-                        self?.finish(.failure(error))
+-                    }
++                listener.start(replenish: false) { [weak self] _ in
++                    self?.ready?.resume()
++                    self?.ready = nil
++                } unavailable: { [weak self] in
++                    self?.finish(.failure(MCPOAuth.Failure.listenerUnavailable))
++                } receive: { [weak self] connection in
++                    await self?.receive(
++                        connection, state: state, issuer: issuer, requiresIssuer: requiresIssuer)
++                }
++                timeoutTask = Task { [weak self] in
++                    do { try await Task.sleep(for: timeout) } catch { return }
++                    self?.finish(.failure(MCPOAuth.Failure.timedOut))
+                 }
+             }
+         } onCancel: {
+             Task { @MainActor [weak self] in self?.cancel() }
+         }
++        try Task.checkCancellation()
+     }
+
+     func code() async throws -> String {
+@@ -63,7 +58,7 @@ final class MCPOAuthListener {
+     /// Cancels, then returns once the listener has let go of its fixed port.
+     func close() async {
+         cancel()
+-        await task?.value
++        await listener?.close()
+     }
+
+     private func finish(_ result: Result<String, Error>) {
+@@ -73,35 +68,20 @@ final class MCPOAuthListener {
+         ready = nil
+         reply?.resume(with: result)
+         reply = nil
+-        task?.cancel()
+-    }
+-
+-    private func run(
+-        _ listener: NetworkListener<TCP>, state: String, issuer: String, requiresIssuer: Bool
+-    ) async throws {
+-        try await listener.onStateUpdate { [weak self] _, status in
+-            switch status {
+-            case .ready:
+-                self?.ready?.resume()
+-                self?.ready = nil
+-            case .waiting, .failed:
+-                self?.finish(.failure(MCPOAuth.Failure.listenerUnavailable))
+-            default: break
+-            }
+-        }.run { [weak self] connection in
+-            await self?.receive(connection, state: state, issuer: issuer, requiresIssuer: requiresIssuer)
+-        }
++        timeoutTask?.cancel()
++        listener?.cancel()
+     }
+
+     private func read(
+-        _ connection: NetworkConnection<TCP>, state: String, issuer: String, requiresIssuer: Bool
++        _ connection: NWConnection, state: String, issuer: String, requiresIssuer: Bool
+     ) async throws {
+         var bytes = Data()
+         while bytes.count < 8192 {
+-            let message = try await connection.receive(atLeast: 1, atMost: 8192 - bytes.count)
++            let message = try await connection.read(maximumLength: 8192 - bytes.count)
++            try Task.checkCancellation()
+             bytes.append(message.content)
+             if bytes.range(of: Data("\r\n\r\n".utf8)) != nil { break }
+-            if message.metadata.endOfStream { return }
++            if message.endOfStream { return }
+         }
+         guard !accepted else { return }
+         guard let request = String(bytes: bytes, encoding: .utf8), request.contains("\r\n\r\n") else {
+@@ -131,7 +111,7 @@ final class MCPOAuthListener {
+             + "Connection: close\r\nContent-Length: \(page.utf8.count)\r\n\r\n\(page)"
+         if outcome != nil { self.accepted = true }
+         do {
+-            try await connection.send(Data(response.utf8), endOfStream: true)
++            try await connection.sendFinal(Data(response.utf8))
+         } catch {
+             if let outcome { self.finish(outcome) }
+             throw error
+@@ -140,7 +120,7 @@ final class MCPOAuthListener {
+     }
+
+     private func receive(
+-        _ connection: NetworkConnection<TCP>, state: String, issuer: String, requiresIssuer: Bool
++        _ connection: NWConnection, state: String, issuer: String, requiresIssuer: Bool
+     ) async {
+         do {
+             try await withThrowingTaskGroup(of: Void.self) { group in
+diff --git a/Tinycast/Features/Notes/UI/NoteEditorView.swift b/Tinycast/Features/Notes/UI/NoteEditorView.swift
+index beaa5e8..3a65550 100644
+--- a/Tinycast/Features/Notes/UI/NoteEditorView.swift
++++ b/Tinycast/Features/Notes/UI/NoteEditorView.swift
+@@ -54,7 +54,7 @@ struct NoteEditorView: NSViewRepresentable {
+
+         private var input: NoteEditorInput
+         private var isInstalling = false
+-        private var undoObservers: [NotificationCenter.ObservationToken] = []
++        private var undoObservers: [NotificationToken] = []
+         /// Held here because the layout manager keeps its delegate weakly.
+         private let fragmentProvider = NoteLayoutFragmentProvider()
+
+@@ -63,19 +63,14 @@ struct NoteEditorView: NSViewRepresentable {
+             input = parent.input
+             renderer = NoteMarkdownRenderer(isEnabled: parent.rendersMarkdown)
+             super.init()
+-            let center = NotificationCenter.default
+-            undoObservers = [
+-                center.addObserver(of: editorUndoManager, for: .didUndoChange) { [weak self] _ in
+-                    self?.sourceDidChange()
+-                },
+-                center.addObserver(of: editorUndoManager, for: .didRedoChange) { [weak self] _ in
++            let changes: [Notification.Name] = [
++                .NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange
++            ]
++            undoObservers = changes.map { name in
++                NotificationToken(name, object: editorUndoManager) { [weak self] in
+                     self?.sourceDidChange()
+                 }
+-            ]
+-        }
+-
+-        deinit {
+-            for observer in undoObservers { NotificationCenter.default.removeObserver(observer) }
++            }
+         }
+
+         private func attach() {
+@@ -237,7 +232,7 @@ struct NoteEditorView: NSViewRepresentable {
+         textView.smartInsertDeleteEnabled = false
+         textView.usesFindBar = true
+         // Its affordance is a child window that drags a closed note back on screen.
+-        textView.writingToolsBehavior = .none
++        if #available(macOS 15, *) { textView.writingToolsBehavior = .none }
+         textView.allowsUndo = true
+         textView.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
+         textView.typingAttributes = NoteMarkdownStyler.literal
+diff --git a/Tinycast/Features/Notes/UI/NoteHeadingMenuView.swift b/Tinycast/Features/Notes/UI/NoteHeadingMenuView.swift
+index b541f66..91ca2d7 100644
+--- a/Tinycast/Features/Notes/UI/NoteHeadingMenuView.swift
++++ b/Tinycast/Features/Notes/UI/NoteHeadingMenuView.swift
+@@ -34,7 +34,7 @@ struct NoteHeadingMenuView: View {
+         }
+         .padding(Theme.Spacing.sm)
+         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+-        .glassEffect(.regular, in: surface)
++        .glassSurface(in: surface)
+         .clipShape(surface)
+         .accessibilityElement(children: .contain)
+         .accessibilityLabel("Heading")
+diff --git a/Tinycast/Features/Notes/UI/NoteSwitcherView.swift b/Tinycast/Features/Notes/UI/NoteSwitcherView.swift
+index 55ab4c3..685ac20 100644
+--- a/Tinycast/Features/Notes/UI/NoteSwitcherView.swift
++++ b/Tinycast/Features/Notes/UI/NoteSwitcherView.swift
+@@ -15,7 +15,7 @@ struct NoteSwitcherView: View {
+             results
+         }
+         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+-        .glassEffect(.regular, in: surface)
++        .glassSurface(in: surface)
+         .clipShape(surface)
+         .onAppear(perform: focusSearch)
+         .onChange(of: notes.switcherFocusRevision) { _, _ in focusSearch() }
+diff --git a/Tinycast/Features/Notes/UI/NotesMenuBarController.swift b/Tinycast/Features/Notes/UI/NotesMenuBarController.swift
+index 0edbbb1..f19f354 100644
+--- a/Tinycast/Features/Notes/UI/NotesMenuBarController.swift
++++ b/Tinycast/Features/Notes/UI/NotesMenuBarController.swift
+@@ -14,7 +14,7 @@ final class NotesMenuBarController: NSObject {
+         menu.addItem(item(.searchNotes, action: #selector(searchNotes)))
+         guard let button = status.button else { return }
+         button.image = NSImage(
+-            systemSymbolName: CommandID.showNotes.sfSymbol,
++            systemSymbolName: SystemSymbolName.resolve(CommandID.showNotes.sfSymbol),
+             accessibilityDescription: String(localized: "Notes"))
+         button.target = self
+         button.action = #selector(click)
+diff --git a/Tinycast/Features/Onboarding/OnboardingFeatureCarousel.swift b/Tinycast/Features/Onboarding/OnboardingFeatureCarousel.swift
+index b7d6197..556b504 100644
+--- a/Tinycast/Features/Onboarding/OnboardingFeatureCarousel.swift
++++ b/Tinycast/Features/Onboarding/OnboardingFeatureCarousel.swift
+@@ -52,7 +52,7 @@ struct OnboardingFeatureCarousel: View {
+
+     private func tile(_ symbol: String) -> some View {
+         let shape = RoundedRectangle(cornerRadius: Theme.Radius.formField)
+-        return Image(systemName: symbol)
++        return Image(systemName: SystemSymbolName.resolve(symbol))
+             .font(.system(size: Theme.Onboarding.featureSymbolSize, weight: .medium))
+             .foregroundStyle(Theme.Colors.brand)
+             .frame(width: Theme.Onboarding.featureIconSize, height: Theme.Onboarding.featureIconSize)
+diff --git a/Tinycast/Features/Onboarding/OnboardingSetupPages.swift b/Tinycast/Features/Onboarding/OnboardingSetupPages.swift
+index a581a00..f530123 100644
+--- a/Tinycast/Features/Onboarding/OnboardingSetupPages.swift
++++ b/Tinycast/Features/Onboarding/OnboardingSetupPages.swift
+@@ -161,7 +161,28 @@ enum OnboardingSetupPages {
+             withAnimation(expanded ? nil : expansionAnimation) { showsItems = expanded }
+         }
+
+-        private var fileCard: some View {
++        @ViewBuilder private var fileCard: some View {
++            if #available(macOS 26, *) {
++                fileCardContent
++                    .dropDestination(for: URL.self, isEnabled: !model.importing) { files, _ in
++                        if files.count == 1, let file = files.first { model.selectFile(file) }
++                    }
++                    .dropConfiguration { DropConfiguration(operation: $0.itemsCount == 1 ? .copy : .forbidden) }
++                    .onDropSessionUpdated { session in
++                        targeted = session.itemsCount == 1 && (session.phase == .entering || session.phase == .active)
++                    }
++            } else {
++                fileCardContent.dropDestination(for: URL.self) { files, _ in
++                    guard !model.importing, files.count == 1, let file = files.first else { return false }
++                    model.selectFile(file)
++                    return true
++                } isTargeted: { hovering in
++                    targeted = hovering && !model.importing
++                }
++            }
++        }
++
++        private var fileCardContent: some View {
+             let shape = RoundedRectangle(cornerRadius: Theme.Radius.dialog)
+             return VStack(spacing: 0) {
+                 HStack(spacing: 0) {
+@@ -219,13 +240,6 @@ enum OnboardingSetupPages {
+                         .allowsHitTesting(false)
+                 }
+             }
+-            .dropDestination(for: URL.self, isEnabled: !model.importing) { files, _ in
+-                if files.count == 1, let file = files.first { model.selectFile(file) }
+-            }
+-            .dropConfiguration { DropConfiguration(operation: $0.itemsCount == 1 ? .copy : .forbidden) }
+-            .onDropSessionUpdated { session in
+-                targeted = session.itemsCount == 1 && (session.phase == .entering || session.phase == .active)
+-            }
+         }
+
+         @ViewBuilder private var fileLabel: some View {
+diff --git a/Tinycast/Features/Onboarding/OnboardingView.swift b/Tinycast/Features/Onboarding/OnboardingView.swift
+index b255b69..150b49c 100644
+--- a/Tinycast/Features/Onboarding/OnboardingView.swift
++++ b/Tinycast/Features/Onboarding/OnboardingView.swift
+@@ -29,9 +29,8 @@ struct OnboardingView: View {
+                             )
+                             .padding(.horizontal, Theme.Onboarding.inset)
+                             .padding(.vertical, inset)
+-                            .frame(maxWidth: .infinity)
++                            .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                         }
+-                        .defaultScrollAnchor(.center, for: .alignment)
+                         .scrollIndicators(.hidden)
+                     }
+                     .id(step)
+@@ -164,7 +163,7 @@ struct OnboardingView: View {
+             .foregroundStyle(usesReturn ? Color.white : Color.primary)
+         }
+         .padding(Theme.Spacing.xs)
+-        .glassEffect(.regular.tint(usesReturn ? Theme.Colors.brand : nil).interactive(), in: Capsule())
++        .frosted(in: Capsule(), tint: usesReturn ? Theme.Colors.brand : nil)
+         .keyboardShortcut(usesReturn ? .defaultAction : nil)
+     }
+
+diff --git a/Tinycast/Features/QuickActions/Service/TextTranslator.swift b/Tinycast/Features/QuickActions/Service/TextTranslator.swift
+index 44ba8f0..023376d 100644
+--- a/Tinycast/Features/QuickActions/Service/TextTranslator.swift
++++ b/Tinycast/Features/QuickActions/Service/TextTranslator.swift
+@@ -2,9 +2,15 @@ import Foundation
+ import NaturalLanguage
+ import Translation
+
+-/// `TranslationError` is macOS 26.4 against a 26.0 floor, so failures stay plain `Error` here.
+ enum TextTranslator {
++    /// Non-interactive translation with an installed language pair requires macOS 26.
++    static var isSupported: Bool {
++        if #available(macOS 26, *) { return true }
++        return false
++    }
++
+     enum Failure: LocalizedError, Equatable {
++        case unavailable
+         case undetectableSource
+         case unsupported
+         case notInstalled(language: String)
+@@ -12,6 +18,8 @@ enum TextTranslator {
+
+         var errorDescription: String? {
+             switch self {
++            case .unavailable:
++                return String(localized: "Not available on this Mac.")
+             case .undetectableSource:
+                 return String(localized: "The language of the selected text could not be identified.")
+             case .unsupported:
+@@ -44,6 +52,7 @@ enum TextTranslator {
+
+     /// Installed pairs only: a missing language is downloaded in System Settings, never from here.
+     static func translate(_ text: String, to target: Locale.Language) async throws -> String {
++        guard #available(macOS 26, *) else { throw Failure.unavailable }
+         guard let source = sourceLanguage(of: text) else { throw Failure.undetectableSource }
+         guard !isSameLanguage(source, target) else { return text }
+         let availability = LanguageAvailability()
+@@ -71,6 +80,7 @@ enum TextTranslator {
+         throw Failure.notInstalled(language: displayName(of: targetIsInstalled ? source : target))
+     }
+
++    @available(macOS 26, *)
+     private static func translate(
+         _ text: String, from source: Locale.Language, to target: Locale.Language
+     ) async throws -> String {
+@@ -84,6 +94,7 @@ enum TextTranslator {
+     }
+
+     /// A download is a locale, so the region a bare code resolves to can miss the one installed.
++    @available(macOS 26, *)
+     private static func installedPair(
+         _ sources: [Locale.Language], _ targets: [Locale.Language],
+         _ availability: LanguageAvailability
+@@ -105,6 +116,7 @@ enum TextTranslator {
+     }
+
+     /// Region may move, since one English is another's asset, but a different script is a language.
++    @available(macOS 26, *)
+     private static func variants(
+         of language: Locale.Language, among supported: [Locale.Language]
+     ) -> [Locale.Language] {
+@@ -123,7 +135,8 @@ enum TextTranslator {
+
+     /// The framework's own list, so the picker cannot offer a pair that only fails at press time.
+     static func supportedLanguages() async -> [Locale.Language] {
+-        await LanguageAvailability().supportedLanguages
++        guard #available(macOS 26, *) else { return [] }
++        return await LanguageAvailability().supportedLanguages
+             .sorted { displayName(of: $0) < displayName(of: $1) }
+     }
+ }
+diff --git a/Tinycast/Features/QuickActions/Settings/QuickActionsSettingsView.swift b/Tinycast/Features/QuickActions/Settings/QuickActionsSettingsView.swift
+index 30ca4e1..b21d8f0 100644
+--- a/Tinycast/Features/QuickActions/Settings/QuickActionsSettingsView.swift
++++ b/Tinycast/Features/QuickActions/Settings/QuickActionsSettingsView.swift
+@@ -89,7 +89,9 @@ struct QuickActionsSettingsView: View {
+
+     private var actionsSection: some View {
+         Section {
+-            ForEach(BuiltInQuickAction.allCases, content: builtInRow)
++            ForEach(BuiltInQuickAction.allCases) { action in
++                if !action.usesTranslationFramework || TextTranslator.isSupported { builtInRow(action) }
++            }
+             ForEach(customActions.actions) { action in
+                 SettingsRow(title: action.name, subtitle: subtitle(for: .custom(action))) {
+                     SettingsSymbolTile(symbol: action.symbol, tint: SettingsTab.quickActions.tint)
+@@ -176,20 +178,30 @@ struct QuickActionsSettingsView: View {
+
+     private var languageSection: some View {
+         Section {
+-            Picker(selection: languageBinding) {
+-                Text("Same as this Mac").tag("")
+-                ForEach(core.quickActionCoordinator.offeredLanguages, id: \.minimalIdentifier) {
+-                    Text(TextTranslator.displayName(of: $0)).tag($0.minimalIdentifier)
++            if TextTranslator.isSupported {
++                Picker(selection: languageBinding) {
++                    Text("Same as this Mac").tag("")
++                    ForEach(core.quickActionCoordinator.offeredLanguages, id: \.minimalIdentifier) {
++                        Text(TextTranslator.displayName(of: $0)).tag($0.minimalIdentifier)
++                    }
++                } label: {
++                    SettingsRowTitle(.quickActionsTranslate, "Translate to")
++                }
++            } else {
++                LabeledContent {
++                    Text("Not available on this Mac.")
++                } label: {
++                    SettingsRowTitle(.quickActionsTranslate, "Translate to")
+                 }
+-            } label: {
+-                SettingsRowTitle(.quickActionsTranslate, "Translate to")
+             }
+         } header: {
+             SettingsSectionHeader(.quickActionsTranslate)
+         } footer: {
+-            Text("Apple's translator, on this Mac. A language downloads on first use.")
+-                .font(.caption)
+-                .foregroundStyle(.secondary)
++            if TextTranslator.isSupported {
++                Text("Apple's translator, on this Mac. A language downloads on first use.")
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++            }
+         }
+     }
+
+diff --git a/Tinycast/Features/QuickActions/UI/QuickActionCoordinator.swift b/Tinycast/Features/QuickActions/UI/QuickActionCoordinator.swift
+index fcd1017..4487421 100644
+--- a/Tinycast/Features/QuickActions/UI/QuickActionCoordinator.swift
++++ b/Tinycast/Features/QuickActions/UI/QuickActionCoordinator.swift
+@@ -60,7 +60,12 @@ final class QuickActionCoordinator {
+     }
+
+     func applyEnabled() {
+-        appIndex.setCommandsVisible(Self.launcherCommands, settings.quickActionsEnabled)
++        var commands = Self.launcherCommands
++        if !TextTranslator.isSupported {
++            commands.remove(.translate)
++            appIndex.setCommandsVisible([.translate], false)
++        }
++        appIndex.setCommandsVisible(commands, settings.quickActionsEnabled)
+         applyCustomQuickActionsPresence()
+         guard settings.quickActionsEnabled else {
+             cancel()
+@@ -182,6 +187,10 @@ final class QuickActionCoordinator {
+
+     func run(_ action: QuickAction) {
+         guard settings.quickActionsEnabled, running == nil else { return }
++        if action.usesTranslationFramework && !TextTranslator.isSupported {
++            core.showMessage(TextTranslator.Failure.unavailable.localizedDescription, tone: .danger)
++            return
++        }
+         let source =
+             paletteCoordinator.isVisible
+             ? InjectionTarget.behindPalette(
+diff --git a/Tinycast/Features/Quicklinks/UI/QuicklinkEditorSession.swift b/Tinycast/Features/Quicklinks/UI/QuicklinkEditorSession.swift
+index 11bc5b9..eef8d4c 100644
+--- a/Tinycast/Features/Quicklinks/UI/QuicklinkEditorSession.swift
++++ b/Tinycast/Features/Quicklinks/UI/QuicklinkEditorSession.swift
+@@ -15,7 +15,7 @@ final class QuicklinkEditorSession {
+     var openWithBundleID: String?
+     var showsInRootSearch: Bool
+     var isPinned: Bool
+-    var selection: TextSelection?
++    var selection: Range<String.Index>?
+     var focusedField: Field = .link
+     var errorMessage: String?
+
+@@ -52,7 +52,7 @@ final class QuicklinkEditorSession {
+
+     func insert(_ token: String) {
+         let offset: Int
+-        if let selection, case .selection(let range) = selection.indices,
++        if let range = selection,
+             range.lowerBound >= link.startIndex, range.upperBound <= link.endIndex
+         {
+             offset = link.distance(from: link.startIndex, to: range.lowerBound)
+@@ -62,7 +62,7 @@ final class QuicklinkEditorSession {
+             link += token
+         }
+         let caret = link.index(link.startIndex, offsetBy: offset + token.count)
+-        selection = TextSelection(range: caret..<caret)
++        selection = caret..<caret
+         focusedField = .link
+     }
+ }
+diff --git a/Tinycast/Features/Settings/SettingsComponents.swift b/Tinycast/Features/Settings/SettingsComponents.swift
+index ab301f9..3c33e28 100644
+--- a/Tinycast/Features/Settings/SettingsComponents.swift
++++ b/Tinycast/Features/Settings/SettingsComponents.swift
+@@ -318,11 +318,11 @@ private struct SettingsEditorPanelSurface: ViewModifier {
+         if controlsOnGlass {
+             draggable
+                 .background(Theme.Colors.panelScrim, in: shape)
+-                .glassEffect(.regular, in: shape)
++                .glassSurface(in: shape)
+         } else {
+             draggable
+                 .background(Theme.Colors.panelScrim, in: shape)
+-                .background { Color.clear.glassEffect(.regular, in: shape) }
++                .background { Color.clear.glassSurface(in: shape) }
+         }
+     }
+ }
+@@ -382,7 +382,7 @@ struct SettingsFilterField: View {
+                 .textFieldStyle(.plain)
+                 .labelsHidden()
+                 .focused($focused)
+-                .pointerStyle(.horizontalText)
++                .textFieldPointer()
+             if !query.isEmpty {
+                 Button {
+                     query = ""
+diff --git a/Tinycast/Features/Snippets/UI/SnippetEditorSession.swift b/Tinycast/Features/Snippets/UI/SnippetEditorSession.swift
+index 8d81a2f..f2ef23a 100644
+--- a/Tinycast/Features/Snippets/UI/SnippetEditorSession.swift
++++ b/Tinycast/Features/Snippets/UI/SnippetEditorSession.swift
+@@ -13,7 +13,7 @@ final class SnippetEditorSession {
+     var text: String
+     var isEnabled: Bool
+     var showsConfirmation: Bool
+-    var selection: TextSelection?
++    var selection: Range<String.Index>?
+     var focusedField: Field = .template
+     var errorMessage: String?
+     var isSaving = false
+@@ -48,7 +48,7 @@ final class SnippetEditorSession {
+
+     func insert(_ token: String) {
+         let offset: Int
+-        if let selection, case .selection(let range) = selection.indices,
++        if let range = selection,
+             range.lowerBound >= text.startIndex, range.upperBound <= text.endIndex
+         {
+             offset = text.distance(from: text.startIndex, to: range.lowerBound)
+@@ -58,7 +58,7 @@ final class SnippetEditorSession {
+             text += token
+         }
+         let caret = text.index(text.startIndex, offsetBy: offset + token.count)
+-        selection = TextSelection(range: caret..<caret)
++        selection = caret..<caret
+         focusedField = .template
+     }
+ }
+diff --git a/Tinycast/Features/Updates/Service/UpdateCheckStore.swift b/Tinycast/Features/Updates/Service/UpdateCheckStore.swift
+index 039d2f4..aec902c 100644
+--- a/Tinycast/Features/Updates/Service/UpdateCheckStore.swift
++++ b/Tinycast/Features/Updates/Service/UpdateCheckStore.swift
+@@ -15,6 +15,12 @@ final class UpdateCheckStore {
+     /// Lets macOS coalesce the wake with other timers.
+     private static let wakeTolerance = Duration.seconds(15)
+
++    private static var currentChannel: ReleaseChannel {
++        // Upstream builds require Tahoe, including those offered to a local Release build.
++        guard #available(macOS 26, *) else { return .development }
++        return ReleaseChannel(bundleID: Bundle.main.bundleIdentifier)
++    }
++
+     let channel: ReleaseChannel
+     let runningVersion: AppVersion?
+
+@@ -35,7 +41,7 @@ final class UpdateCheckStore {
+     @ObservationIgnored private(set) var pump: Task<Void, Never>?
+
+     init(
+-        channel: ReleaseChannel = ReleaseChannel(bundleID: Bundle.main.bundleIdentifier),
++        channel: ReleaseChannel = UpdateCheckStore.currentChannel,
+         runningVersion: AppVersion? = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+             .flatMap(AppVersion.init),
+         fileURL: URL = AppPaths.caches().appendingPathComponent("update-check.json"),
+@@ -49,7 +55,7 @@ final class UpdateCheckStore {
+         self.fileURL = fileURL
+         self.fetch = fetch
+         self.wait = wait
+-        guard let data = try? Data(contentsOf: fileURL),
++        guard channel.updatesItself, let data = try? Data(contentsOf: fileURL),
+             let cache = try? JSONDecoder().decode(Cache.self, from: data)
+         else { return }
+         latest = cache.latest
+diff --git a/Tinycast/Features/Updates/UI/UpdatePill.swift b/Tinycast/Features/Updates/UI/UpdatePill.swift
+index 5df1c47..300f239 100644
+--- a/Tinycast/Features/Updates/UI/UpdatePill.swift
++++ b/Tinycast/Features/Updates/UI/UpdatePill.swift
+@@ -87,9 +87,7 @@ struct UpdatePill: View {
+         .padding(.leading, metrics.spacing.lg)
+         .padding(.trailing, metrics.spacing.xs)
+         .frame(height: metrics.size.menuButton)
+-        .glassEffect(
+-            .regular.tint(content.tint.opacity(Self.tintOpacity)).interactive(), in: Capsule()
+-        )
++        .frosted(in: Capsule(), tint: content.tint.opacity(Self.tintOpacity))
+         .fixedSize()
+         .padding(.leading, metrics.spacing.md)
+     }
+@@ -112,8 +110,12 @@ struct UpdatePill: View {
+         case .symbol(let name):
+             SymbolImage(name: name, size: size, monochrome: true)
+         case .spinner:
+-            SymbolImage(name: "progress.indicator", size: size, monochrome: true)
+-                .symbolEffect(.variableColor.iterative.dimInactiveLayers.nonReversing)
++            if #available(macOS 15, *) {
++                SymbolImage(name: "progress.indicator", size: size, monochrome: true)
++                    .symbolEffect(.variableColor.iterative.dimInactiveLayers.nonReversing)
++            } else {
++                ProgressView().controlSize(.small).frame(width: size, height: size)
++            }
+         case .ring(let fraction):
+             let stroke = metrics.scaled(Self.ringStroke)
+             ZStack {
+diff --git a/Tinycast/Features/Widgets/Settings/WeatherCitySearch.swift b/Tinycast/Features/Widgets/Settings/WeatherCitySearch.swift
+index cfc5c66..882bdd1 100644
+--- a/Tinycast/Features/Widgets/Settings/WeatherCitySearch.swift
++++ b/Tinycast/Features/Widgets/Settings/WeatherCitySearch.swift
+@@ -37,9 +37,11 @@ final class WeatherCitySearch: NSObject, @MainActor MKLocalSearchCompleterDelega
+         let request = makeCompleter()
+         request.resultTypes = .address
+         // Some cities, including London and Tokyo, are administrative areas in Maps.
+-        request.addressFilter = MKAddressFilter(including: [
+-            .locality, .administrativeArea, .subAdministrativeArea
+-        ])
++        if #available(macOS 15, *) {
++            request.addressFilter = MKAddressFilter(including: [
++                .locality, .administrativeArea, .subAdministrativeArea
++            ])
++        }
+         request.delegate = self
+         completer = request
+         request.queryFragment = text
+@@ -92,7 +94,12 @@ final class WeatherCitySearch: NSObject, @MainActor MKLocalSearchCompleterDelega
+             failed = true
+             return nil
+         }
+-        let point = item.location.coordinate
++        let point: CLLocationCoordinate2D
++        if #available(macOS 26, *) {
++            point = item.location.coordinate
++        } else {
++            point = item.placemark.coordinate
++        }
+         // The resolved point can name a district instead of the city the user picked.
+         return WeatherPlace(
+             city: choice.title,
+diff --git a/Tinycast/Features/Widgets/Settings/WeatherSettings.swift b/Tinycast/Features/Widgets/Settings/WeatherSettings.swift
+index 8adad6a..a98292c 100644
+--- a/Tinycast/Features/Widgets/Settings/WeatherSettings.swift
++++ b/Tinycast/Features/Widgets/Settings/WeatherSettings.swift
+@@ -75,7 +75,7 @@ private struct WeatherCityPicker: View {
+         }
+         if !search.matches.isEmpty {
+             VStack(spacing: Theme.Spacing.xxs) {
+-                ForEach(search.matches.enumerated(), id: \.offset) { index, match in
++                ForEach(Array(search.matches.enumerated()), id: \.offset) { index, match in
+                     let selected = index == search.highlight
+                     Button {
+                         search.choose(index)
+diff --git a/Tinycast/Features/Widgets/UI/FlightCard.swift b/Tinycast/Features/Widgets/UI/FlightCard.swift
+index 949146c..ac93299 100644
+--- a/Tinycast/Features/Widgets/UI/FlightCard.swift
++++ b/Tinycast/Features/Widgets/UI/FlightCard.swift
+@@ -165,7 +165,7 @@ struct FlightContent: View {
+     }
+
+     private func legible(_ tint: Color) -> Color {
+-        scheme == .light ? tint.mix(with: .primary, by: 0.34) : tint
++        scheme == .light ? Theme.Colors.blend(tint, with: .primary, by: 0.34) : tint
+     }
+
+     @ViewBuilder private var delay: some View {
+diff --git a/Tinycast/Features/Widgets/UI/WidgetRow.swift b/Tinycast/Features/Widgets/UI/WidgetRow.swift
+index eda7da1..023a326 100644
+--- a/Tinycast/Features/Widgets/UI/WidgetRow.swift
++++ b/Tinycast/Features/Widgets/UI/WidgetRow.swift
+@@ -95,7 +95,7 @@ struct WidgetRow: View {
+             .contentShape(Rectangle())
+             .onRightClick { onActions(slot.kind) }
+         }
+-        .onScrollVisibilityChange(threshold: 0.05) { onScreen = $0 }
++        .observeScrollVisibility(threshold: 0.05) { onScreen = $0 }
+         .onReceive(center.publisher(for: NSWorkspace.willSleepNotification)) { _ in asleep = true }
+         .onReceive(center.publisher(for: NSWorkspace.didWakeNotification)) { _ in asleep = false }
+         .task(id: graphs) { await widgets.collect(graphs) }
+diff --git a/Tinycast/Features/WindowSwitcher/Service/WindowSwitchSession.swift b/Tinycast/Features/WindowSwitcher/Service/WindowSwitchSession.swift
+index 740c994..1b837f3 100644
+--- a/Tinycast/Features/WindowSwitcher/Service/WindowSwitchSession.swift
++++ b/Tinycast/Features/WindowSwitcher/Service/WindowSwitchSession.swift
+@@ -11,7 +11,7 @@ final class WindowSwitchSession {
+     /// Live AX handles, so they are never observed and never outlive the show.
+     @ObservationIgnored private var elements: [Int: WindowSwitchSweep.Element] = [:]
+     /// Held only while rows are shown, so an app that quits takes its rows with it.
+-    @ObservationIgnored private var terminationToken: NotificationCenter.ObservationToken?
++    @ObservationIgnored private var terminationToken: NotificationToken?
+
+     func present(_ snapshot: WindowSwitchSweep.Snapshot) {
+         self.snapshot = WindowSwitchOrder.sorted(snapshot.entries)
+@@ -23,9 +23,6 @@ final class WindowSwitchSession {
+     func element(for handle: Int) -> WindowSwitchSweep.Element? { elements[handle] }
+
+     func reset() {
+-        if let terminationToken {
+-            NSWorkspace.shared.notificationCenter.removeObserver(terminationToken)
+-        }
+         terminationToken = nil
+         snapshot = []
+         filtered = []
+@@ -48,9 +45,16 @@ final class WindowSwitchSession {
+
+     private func observeTerminations() {
+         guard terminationToken == nil else { return }
+-        terminationToken = NSWorkspace.shared.notificationCenter.addObserver(
+-            of: NSWorkspace.shared, for: NSWorkspace.DidTerminateApplicationMessage.self
+-        ) { [weak self] in self?.removeWindows(of: $0.application.processIdentifier) }
++        let center = NSWorkspace.shared.notificationCenter
++        let token = center.addObserver(
++            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
++        ) { [weak self] note in
++            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
++            else { return }
++            let pid = app.processIdentifier
++            MainActor.assumeIsolated { self?.removeWindows(of: pid) }
++        }
++        terminationToken = NotificationToken(token, center: center)
+     }
+
+     private func removeWindows(of pid: pid_t) {
+diff --git a/Tinycast/Palette/CommandEscapeTap.swift b/Tinycast/Palette/CommandEscapeTap.swift
+index c688c9f..c1eb3c2 100644
+--- a/Tinycast/Palette/CommandEscapeTap.swift
++++ b/Tinycast/Palette/CommandEscapeTap.swift
+@@ -1,6 +1,6 @@
+ import AppKit
+ import Carbon.HIToolbox
+-import Synchronization
++import os
+
+ private func commandEscapeTapCallback(
+     proxy: CGEventTapProxy, type: CGEventType, event: CGEvent,
+@@ -85,7 +85,7 @@ final class CommandEscapeTap {
+             var installation: Installation?
+         }
+
+-        private let state = Mutex(State())
++        private let state = OSAllocatedUnfairLock(initialState: State())
+         private let installer: Installer
+         private let onChord: @MainActor @Sendable () -> Void
+
+@@ -131,9 +131,10 @@ final class CommandEscapeTap {
+                 else { return }
+                 CFRunLoopAddSource(runLoop, source, .defaultMode)
+                 defer { CFRunLoopRemoveSource(runLoop, source, .defaultMode) }
++                let installation = Installation(port: port, runLoop: runLoop)
+                 let shouldRun = state.withLock { state in
+                     guard state.isActive else { return false }
+-                    state.installation = Installation(port: port, runLoop: runLoop)
++                    state.installation = installation
+                     return true
+                 }
+                 guard shouldRun else { return }
+diff --git a/Tinycast/Palette/PaletteSearchField.swift b/Tinycast/Palette/PaletteSearchField.swift
+index 9d3e4f0..4c1a112 100644
+--- a/Tinycast/Palette/PaletteSearchField.swift
++++ b/Tinycast/Palette/PaletteSearchField.swift
+@@ -9,7 +9,7 @@ struct PaletteSearchField: View {
+         @Bindable var palette = palette
+         let font = metrics.typography.searchFieldNSFont
+         Input(text: $palette.query, font: font, mode: palette.mode, prompt: prompt)
+-            .pointerStyle(.horizontalText)
++            .textFieldPointer()
+             .frame(maxHeight: .infinity)
+             // The active editor keeps its original placeholder when the screen changes.
+             .background(alignment: .leading) {
+diff --git a/Tinycast/Palette/RootPaletteView.swift b/Tinycast/Palette/RootPaletteView.swift
+index 054f3d6..0a71968 100644
+--- a/Tinycast/Palette/RootPaletteView.swift
++++ b/Tinycast/Palette/RootPaletteView.swift
+@@ -369,7 +369,11 @@ struct RootPaletteView: View {
+                 .background(bareWindow ? .clear : Theme.Colors.panelScrim)
+                 // Square, as rounded glass feathers its edge; the clip alone cuts a crisp corner.
+                 .background {
+-                    Color.clear.glassEffect(bareWindow ? .identity : .regular, in: Rectangle())
++                    if #available(macOS 26, *) {
++                        Color.clear.glassEffect(bareWindow ? .identity : .regular, in: Rectangle())
++                    } else if !bareWindow {
++                        GlassEffectView().allowsHitTesting(false)
++                    }
+                 }
+                 .overlay {
+                     Theme.Colors.dialogDimming
+diff --git a/Tinycast/Platform/Images/IconCache.swift b/Tinycast/Platform/Images/IconCache.swift
+index 23a39a0..4f01519 100644
+--- a/Tinycast/Platform/Images/IconCache.swift
++++ b/Tinycast/Platform/Images/IconCache.swift
+@@ -1,6 +1,6 @@
+ import AppKit
+ import SwiftUI
+-import Synchronization
++import os
+ import UniformTypeIdentifiers
+
+ struct IconCacheGeneration {
+@@ -53,8 +53,20 @@ struct IconRequest<Key: Hashable>: Hashable {
+ }
+
+ enum SystemSymbolName {
+-    // This pair swaps glyphs in Dark, so there each name draws as the other.
+-    static func resolve(_ name: String, isDark: Bool) -> String {
++    // Check the installed catalog once so AppKit's aliases take priority over substitutions.
++    private static let fallbackNames: [String: String] = [
++        "text.page": "doc.text",
++        "text.page.fill": "doc.text.fill",
++        "text.line.3.summary": "text.alignleft",
++        "wand.and.sparkles": "wand.and.stars",
++        "translate": "globe",
++        "squareroot": "function",
++        "clock.arrow.trianglehead.2.counterclockwise.rotate.90": "clock.arrow.circlepath"
++    ].filter { NSImage(systemSymbolName: $0.key, accessibilityDescription: nil) == nil }
++
++    static func resolve(_ name: String, isDark: Bool = false) -> String {
++        if let fallback = fallbackNames[name] { return fallback }
++        // This pair swaps glyphs in Dark, so there each name draws as the other.
+         guard isDark else { return name }
+         switch name {
+         case "face.smiling": return "face.smiling.inverse"
+@@ -113,7 +125,7 @@ enum IconCache {
+
+     private static let storage = Storage()
+     private static let displayPixel: CGFloat = 48
+-    private static let fittedGeneration = Mutex(IconCacheGeneration())
++    private static let fittedGeneration = OSAllocatedUnfairLock(initialState: IconCacheGeneration())
+
+     /// Cache-only lookups (never decode) so a row can paint an already-warm icon on the same frame.
+     static func cached(forFile path: String, stamp: Int = 0, size: IconSize? = nil) -> NSImage? {
+@@ -127,7 +139,7 @@ enum IconCache {
+     }
+
+     /// Tiles rasterize off-main, where a dynamic `NSColor` resolves wrong, so carry the surface.
+-    private static let darkSurface = Mutex(true)
++    private static let darkSurface = OSAllocatedUnfairLock(initialState: true)
+
+     /// Only a real change invalidates: most `effectiveAppearance` notifications do not move it.
+     @MainActor static func setDarkSurface(_ isDark: Bool) {
+@@ -142,7 +154,7 @@ enum IconCache {
+     @MainActor static let style = IconStyleSignal()
+
+     /// The same count, readable off-main because every cache key carries it.
+-    private static let styleGeneration = Mutex(0)
++    private static let styleGeneration = OSAllocatedUnfairLock(initialState: 0)
+
+     /// For icons resolved synchronously in `body`: the read *is* the subscription, so not a no-op.
+     @MainActor static func observeStyle() { _ = style.generation }
+@@ -423,7 +435,7 @@ enum IconCache {
+             }
+         ).value
+         guard let image = decoded.image, !Task.isCancelled else { return nil }
+-        return fittedGeneration.withLock { current in
++        return fittedGeneration.withLockUnchecked { current in
+             current.publish(image, capturedAt: generation) { image in
+                 storage.fitted.setObject(image, forKey: fittedKey(path), cost: decoded.cost)
+             }
+diff --git a/Tinycast/Platform/Images/ImageThumbnail.swift b/Tinycast/Platform/Images/ImageThumbnail.swift
+index 39e81d3..35afe47 100644
+--- a/Tinycast/Platform/Images/ImageThumbnail.swift
++++ b/Tinycast/Platform/Images/ImageThumbnail.swift
+@@ -1,6 +1,6 @@
+ import AppKit
+ import ImageIO
+-import Synchronization
++import os
+
+ enum ImageThumbnail {
+     private static let cache = ThumbnailCache(
+@@ -108,7 +108,7 @@ enum ImageThumbnail {
+     }
+
+     private final class Cancellation: Sendable {
+-        let flag = Mutex(false)
++        let flag = OSAllocatedUnfairLock(initialState: false)
+     }
+
+     /// `terminate()` traps on a process that never launched, so the state has to be asked first.
+diff --git a/Tinycast/Platform/LoopbackListener.swift b/Tinycast/Platform/LoopbackListener.swift
+new file mode 100644
+index 0000000..769d84b
+--- /dev/null
++++ b/Tinycast/Platform/LoopbackListener.swift
+@@ -0,0 +1,123 @@
++import Foundation
++import Network
++
++/// A TCP listener scoped to 127.0.0.1, with one cancellable task per request.
++@MainActor
++final class LoopbackListener {
++    private enum Phase { case listening, closing, closed }
++
++    private let listener: NWListener
++    private var phase = Phase.listening
++    private var active: [ObjectIdentifier: (NWConnection, Task<Void, Never>)] = [:]
++    private var waiters: [CheckedContinuation<Void, Never>] = []
++
++    init(port: NWEndpoint.Port) throws {
++        let parameters = NWParameters.tcp
++        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
++        listener = try NWListener(using: parameters)
++        listener.newConnectionLimit = 16
++    }
++
++    isolated deinit { cancel() }
++
++    func start(
++        replenish: Bool, ready: @escaping @MainActor @Sendable (NWEndpoint.Port) -> Void,
++        unavailable: @escaping @MainActor @Sendable () -> Void,
++        receive: @escaping @MainActor @Sendable (NWConnection) async -> Void
++    ) {
++        // Both callbacks run on the main queue passed to start(queue:) below.
++        listener.stateUpdateHandler = { [weak self] state in
++            MainActor.assumeIsolated {
++                guard let self else { return }
++                switch state {
++                case .ready:
++                    guard self.phase == .listening else { return }
++                    guard let port = self.listener.port else { return unavailable() }
++                    ready(port)
++                case .waiting:
++                    if self.phase == .listening { unavailable() }
++                case .failed, .cancelled:
++                    if self.phase == .listening { unavailable() }
++                    self.phase = .closed
++                    for waiter in self.waiters { waiter.resume() }
++                    self.waiters.removeAll()
++                default: break
++                }
++            }
++        }
++        listener.newConnectionHandler = { [weak self] connection in
++            MainActor.assumeIsolated {
++                guard let self, self.phase == .listening else { return connection.cancel() }
++                let id = ObjectIdentifier(connection)
++                connection.start(queue: .main)
++                let task = Task { [weak self] in
++                    defer {
++                        connection.cancel()
++                        self?.active[id] = nil
++                        if replenish, self?.phase == .listening { self?.listener.newConnectionLimit += 1 }
++                    }
++                    guard !Task.isCancelled else { return }
++                    await receive(connection)
++                }
++                self.active[id] = (connection, task)
++            }
++        }
++        listener.start(queue: .main)
++    }
++
++    func cancel() {
++        guard phase == .listening else { return }
++        phase = .closing
++        listener.cancel()
++        for (connection, task) in active.values {
++            task.cancel()
++            connection.cancel()
++        }
++    }
++
++    /// A replacement listener can bind the same port once Network reports cancellation.
++    func close() async {
++        cancel()
++        for (_, task) in active.values { await task.value }
++        guard phase != .closed else { return }
++        await withCheckedContinuation { waiters.append($0) }
++    }
++}
++
++extension NWConnection {
++    func read(maximumLength: Int) async throws -> (content: Data, endOfStream: Bool) {
++        try await withTaskCancellationHandler {
++            try Task.checkCancellation()
++            return try await withCheckedThrowingContinuation { continuation in
++                receive(minimumIncompleteLength: 1, maximumLength: maximumLength) { data, _, end, error in
++                    if let error {
++                        continuation.resume(throwing: error)
++                    } else {
++                        continuation.resume(returning: (data ?? Data(), end))
++                    }
++                }
++            }
++        } onCancel: {
++            cancel()
++        }
++    }
++
++    func sendFinal(_ content: Data) async throws {
++        try await withTaskCancellationHandler {
++            try Task.checkCancellation()
++            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
++                send(
++                    content: content, contentContext: .finalMessage, isComplete: true,
++                    completion: .contentProcessed { error in
++                        if let error {
++                            continuation.resume(throwing: error)
++                        } else {
++                            continuation.resume()
++                        }
++                    })
++            }
++        } onCancel: {
++            cancel()
++        }
++    }
++}
+diff --git a/Tinycast/Platform/NotificationToken.swift b/Tinycast/Platform/NotificationToken.swift
+index 0ac5115..e35b8f2 100644
+--- a/Tinycast/Platform/NotificationToken.swift
++++ b/Tinycast/Platform/NotificationToken.swift
+@@ -10,6 +10,16 @@ final class NotificationToken {
+         self.center = center
+     }
+
++    convenience init(
++        _ name: Notification.Name, object: AnyObject? = nil, center: NotificationCenter = .default,
++        onChange: @escaping @MainActor @Sendable () -> Void
++    ) {
++        let token = center.addObserver(forName: name, object: object, queue: .main) { _ in
++            MainActor.assumeIsolated { onChange() }
++        }
++        self.init(token, center: center)
++    }
++
+     deinit {
+         center.removeObserver(token)
+     }
+diff --git a/Tinycast/Platform/Permissions/Permissions.swift b/Tinycast/Platform/Permissions/Permissions.swift
+index 02143ce..1634dba 100644
+--- a/Tinycast/Platform/Permissions/Permissions.swift
++++ b/Tinycast/Platform/Permissions/Permissions.swift
+@@ -17,7 +17,7 @@ struct PrivacySettings {
+
+     init(version: OperatingSystemVersion) {
+         switch (version.majorVersion, version.minorVersion) {
+-        case (26, _):
++        case (...26, _):
+             appControl = Self.accessibility
+         case (27, 0...2):
+             appControl = Self.deviceControl
+diff --git a/Tinycast/Platform/SonomaAudioDevice.swift b/Tinycast/Platform/SonomaAudioDevice.swift
+new file mode 100644
+index 0000000..2f05994
+--- /dev/null
++++ b/Tinycast/Platform/SonomaAudioDevice.swift
+@@ -0,0 +1,114 @@
++import CoreAudio
++import Foundation
++
++/// Core Audio's C interface for systems before AudioHardwareSystem.
++nonisolated struct SonomaAudioDevice {
++    struct Failure: Error {
++        let status: OSStatus
++    }
++
++    private static let system = SonomaAudioDevice(id: AudioObjectID(kAudioObjectSystemObject))
++    private let id: AudioDeviceID
++
++    static func output(uid: String? = nil) throws -> Self? {
++        var device = AudioDeviceID(kAudioObjectUnknown)
++        if let uid {
++            var address = property(kAudioHardwarePropertyTranslateUIDToDevice)
++            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
++            try withUnsafePointer(to: uid as CFString) { qualifier in
++                try check(
++                    AudioObjectGetPropertyData(
++                        system.id, &address, UInt32(MemoryLayout<CFString>.size), qualifier, &size, &device))
++            }
++        } else {
++            device = try system.read(kAudioHardwarePropertyDefaultOutputDevice, initial: device)
++        }
++        return device == kAudioObjectUnknown ? nil : Self(id: device)
++    }
++
++    static func devices() throws -> [Self] {
++        var address = property(kAudioHardwarePropertyDevices)
++        var size: UInt32 = 0
++        try check(AudioObjectGetPropertyDataSize(system.id, &address, 0, nil, &size))
++        guard size > 0 else { return [] }
++        let stride = MemoryLayout<AudioDeviceID>.stride
++        guard Int(size).isMultiple(of: stride) else { throw Failure(status: kAudioHardwareBadPropertySizeError) }
++        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / stride)
++        try ids.withUnsafeMutableBytes { buffer in
++            try check(AudioObjectGetPropertyData(system.id, &address, 0, nil, &size, buffer.baseAddress!))
++        }
++        return ids.prefix(Int(size) / stride).map { Self(id: $0) }
++    }
++
++    var uid: String { get throws { try string(kAudioDevicePropertyDeviceUID) } }
++    var name: String { get throws { try string(kAudioObjectPropertyName) } }
++
++    var canBeDefaultOutputDevice: Bool {
++        get throws {
++            var address = Self.property(
++                kAudioDevicePropertyDeviceCanBeDefaultDevice, scope: kAudioDevicePropertyScopeOutput)
++            guard AudioObjectHasProperty(id, &address) else { return false }
++            return try read(address.mSelector, scope: address.mScope, initial: UInt32(0)) != 0
++        }
++    }
++
++    func select() throws {
++        try Self.system.write(id, to: kAudioHardwarePropertyDefaultOutputDevice)
++    }
++
++    var hasMainVolume: Bool {
++        var address = Self.property(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput)
++        var settable = DarwinBoolean(false)
++        return AudioObjectHasProperty(id, &address)
++            && AudioObjectIsPropertySettable(id, &address, &settable) == noErr && settable.boolValue
++    }
++
++    func volume() throws -> Float {
++        try read(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, initial: Float(0))
++    }
++
++    func setVolume(_ volume: Float) throws {
++        try write(volume, to: kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput)
++    }
++
++    private func string(_ selector: AudioObjectPropertySelector) throws -> String {
++        let value: Unmanaged<CFString>? = try read(selector, initial: nil)
++        guard let value else { throw Failure(status: kAudioHardwareBadDeviceError) }
++        return value.takeRetainedValue() as String
++    }
++
++    private func read<Value>(
++        _ selector: AudioObjectPropertySelector,
++        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, initial: Value
++    ) throws -> Value {
++        var address = Self.property(selector, scope: scope)
++        var value = initial
++        var size = UInt32(MemoryLayout<Value>.size)
++        try withUnsafeMutablePointer(to: &value) { pointer in
++            try Self.check(AudioObjectGetPropertyData(id, &address, 0, nil, &size, pointer))
++        }
++        return value
++    }
++
++    private func write<Value: BitwiseCopyable>(
++        _ value: Value, to selector: AudioObjectPropertySelector,
++        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
++    ) throws {
++        var address = Self.property(selector, scope: scope)
++        try withUnsafePointer(to: value) { pointer in
++            try Self.check(
++                AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<Value>.size), pointer))
++        }
++    }
++
++    private static func property(
++        _ selector: AudioObjectPropertySelector,
++        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
++    ) -> AudioObjectPropertyAddress {
++        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
++    }
++
++    private static func check(_ status: OSStatus) throws {
++        guard status == noErr else { throw Failure(status: status) }
++    }
++}
+diff --git a/Tinycast/Windows/Dialog/DialogView.swift b/Tinycast/Windows/Dialog/DialogView.swift
+index 5c22ebd..115406b 100644
+--- a/Tinycast/Windows/Dialog/DialogView.swift
++++ b/Tinycast/Windows/Dialog/DialogView.swift
+@@ -72,7 +72,7 @@ struct DialogView: View {
+         .padding(metrics.spacing.dialogInset)
+         .frame(width: width, alignment: .leading)
+         .background(Theme.Colors.panelScrim, in: shape)
+-        .background { Color.clear.glassEffect(.regular, in: shape) }
++        .background { Color.clear.glassSurface(in: shape) }
+     }
+
+     @ViewBuilder private var actions: some View {
+diff --git a/Tinycast/Windows/HUD/MessageHUDView.swift b/Tinycast/Windows/HUD/MessageHUDView.swift
+index e03dec5..a0e8299 100644
+--- a/Tinycast/Windows/HUD/MessageHUDView.swift
++++ b/Tinycast/Windows/HUD/MessageHUDView.swift
+@@ -126,10 +126,14 @@ struct MessageHUDView: View {
+             Image(systemName: tone.hudSymbol)
+                 .foregroundStyle(tone.tint)
+         case .progress:
+-            // A `ProgressView` spinner is drawn by AppKit and ignores every tint it is given.
+-            Image(systemName: "progress.indicator")
+-                .foregroundStyle(Theme.Colors.progress)
+-                .symbolEffect(.variableColor.iterative.dimInactiveLayers.nonReversing)
++            if #available(macOS 15, *) {
++                // The system spinner ignores tint, so prefer the animating symbol where available.
++                Image(systemName: "progress.indicator")
++                    .foregroundStyle(Theme.Colors.progress)
++                    .symbolEffect(.variableColor.iterative.dimInactiveLayers.nonReversing)
++            } else {
++                ProgressView().controlSize(.small)
++            }
+         }
+     }
+ }
